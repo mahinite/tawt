@@ -1,0 +1,151 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:tawt/app.dart';
+import 'package:tawt/core/theme/tawt_theme.dart';
+import 'package:tawt/features/settings/presentation/settings_notifier.dart';
+import 'package:tawt/features/timer/presentation/timer_notifier.dart';
+import 'package:tawt/shared/providers/app_providers.dart';
+import 'package:tawt/shared/services/notification_service.dart';
+import 'package:tawt/shared/services/sound_service.dart';
+
+Future<ProviderContainer> _pumpTawtApp(
+  WidgetTester tester, {
+  Size size = const Size(390, 844),
+  Map<String, Object> initialPrefs = const {},
+}) async {
+  SharedPreferences.setMockInitialValues(initialPrefs);
+  final prefs = await SharedPreferences.getInstance();
+
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+
+  final container = ProviderContainer(
+    overrides: [
+      sharedPreferencesProvider.overrideWithValue(prefs),
+      soundServiceProvider.overrideWithValue(const NoopSoundService()),
+      notificationServiceProvider
+          .overrideWithValue(const NoopNotificationService()),
+    ],
+  );
+  addTearDown(container.dispose);
+
+  await tester.pumpWidget(
+    UncontrolledProviderScope(
+      container: container,
+      child: const TawtApp(),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return container;
+}
+
+void main() {
+  testWidgets('renders initial focus screen with 25:00, pills, cycle, and compact task line',
+      (tester) async {
+    await _pumpTawtApp(tester, size: const Size(390, 844));
+
+    expect(find.text('25:00'), findsOneWidget);
+    expect(find.text('Pomodoro'), findsOneWidget);
+    expect(find.text('Short Break'), findsOneWidget);
+    expect(find.text('Long Break'), findsOneWidget);
+    expect(find.text('Cycles: 0'), findsOneWidget);
+    expect(find.text('Next: Short Break'), findsOneWidget);
+    expect(find.text('TAWT'), findsOneWidget);
+    expect(find.textContaining('current task:'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mode switching updates displayed timer duration', (tester) async {
+    await _pumpTawtApp(tester);
+
+    await tester.tap(find.text('Short Break'));
+    await tester.pumpAndSettle();
+    expect(find.text('05:00'), findsOneWidget);
+    expect(find.text('Next: Pomodoro'), findsOneWidget);
+
+    await tester.tap(find.text('Long Break'));
+    await tester.pumpAndSettle();
+    expect(find.text('15:00'), findsOneWidget);
+
+    await tester.tap(find.text('Pomodoro'));
+    await tester.pumpAndSettle();
+    expect(find.text('25:00'), findsOneWidget);
+  });
+
+  testWidgets('task panel creates, selects, and completes a task', (tester) async {
+    await _pumpTawtApp(tester);
+
+    await tester.tap(find.byTooltip('Tasks'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Tasks'), findsOneWidget);
+    expect(find.text('No tasks yet. Create one to get started.'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'What to focus on?'),
+      'Write chapter 3',
+    );
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.add_rounded).last);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Write chapter 3'), findsWidgets);
+
+    // Close panel and verify inline active task line shows it
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Write chapter 3'), findsOneWidget);
+
+    // Mark done from inline check button
+    await tester.tap(find.byTooltip('Mark Done'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('none'), findsOneWidget);
+  });
+
+  testWidgets('settings panel switches Dark/Light theme and updates durations',
+      (tester) async {
+    final container = await _pumpTawtApp(tester);
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Settings'), findsOneWidget);
+
+    await tester.tap(find.text('Light'));
+    await tester.pumpAndSettle();
+
+    expect(container.read(settingsProvider).themeId, TawtTheme.lightId);
+
+    // Update Pomodoro duration to 30 and submit
+    final workField = find.byType(TextField).first;
+    await tester.enterText(workField, '30');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+
+    expect(container.read(settingsProvider).pomodoroLength, 30);
+    expect(container.read(timerProvider).remainingSeconds, 1800);
+  });
+
+  testWidgets('no layout overflow across phone, narrow, tablet, and desktop viewports',
+      (tester) async {
+    const viewports = [
+      Size(360, 800),
+      Size(390, 844),
+      Size(600, 520), // short landscape phone
+      Size(768, 1024),
+      Size(1440, 900),
+    ];
+
+    for (final size in viewports) {
+      await _pumpTawtApp(tester, size: size);
+      expect(find.text('25:00'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'Overflow at $size');
+    }
+  });
+}

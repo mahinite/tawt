@@ -1,0 +1,243 @@
+import 'dart:async';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tawt/features/settings/domain/settings.dart';
+import 'package:tawt/features/timer/domain/timer_engine.dart';
+import 'package:tawt/features/timer/domain/timer_mode.dart';
+import 'package:tawt/features/timer/domain/timer_state.dart';
+import 'package:tawt/shared/services/clock.dart';
+
+class FakeClock implements Clock {
+  FakeClock([DateTime? initial])
+      : _now = initial ?? DateTime.utc(2026, 1, 1, 12, 0, 0);
+
+  DateTime _now;
+
+  void advance(Duration duration) {
+    _now = _now.add(duration);
+  }
+
+  @override
+  DateTime now() => _now;
+
+  @override
+  int nowMs() => _now.millisecondsSinceEpoch;
+}
+
+class FakeTimer implements Timer {
+  FakeTimer(this.onTick);
+  final void Function() onTick;
+  bool cancelled = false;
+
+  @override
+  void cancel() {
+    cancelled = true;
+  }
+
+  @override
+  bool get isActive => !cancelled;
+
+  @override
+  int get tick => 0;
+}
+
+void main() {
+  late FakeClock clock;
+  late TimerState state;
+  late Settings settings;
+  late List<SessionCompletedPayload> completedSessions;
+  late List<(int, int)> pomodoroTicks;
+  late int soundCount;
+  late List<(int?, TimerMode)> schedules;
+  late List<FakeTimer> createdTimers;
+  late List<void Function()> queuedAutoStarts;
+  late TimerEngine engine;
+
+  setUp(() {
+    clock = FakeClock();
+    settings = const Settings();
+    state = TimerState.initial(pomodoroMinutes: settings.pomodoroLength);
+    completedSessions = [];
+    pomodoroTicks = [];
+    soundCount = 0;
+    schedules = [];
+    createdTimers = [];
+    queuedAutoStarts = [];
+
+    engine = TimerEngine(
+      clock: clock,
+      getTimerState: () => state,
+      setTimerState: (next) => state = next,
+      getSettings: () => settings,
+      onSessionComplete: completedSessions.add,
+      onPomodoroTick: (rem, cycle) => pomodoroTicks.add((rem, cycle)),
+      onPlayCompletionSound: () => soundCount++,
+      onScheduleChanged: (endMs, mode) => schedules.add((endMs, mode)),
+      timerFactory: (_, cb) {
+        final t = FakeTimer(cb);
+        createdTimers.add(t);
+        return t;
+      },
+      autoStartScheduler: queuedAutoStarts.add,
+    );
+  });
+
+  tearDown(() {
+    engine.dispose();
+  });
+
+  test('initial state starts paused at 25:00', () {
+    expect(state.mode, TimerMode.pomodoro);
+    expect(state.remainingSeconds, 1500);
+    expect(state.running, isFalse);
+    expect(state.cycleCount, 0);
+  });
+
+  test('start schedules end timestamp and ticks via wall clock', () {
+    engine.start();
+
+    expect(state.running, isTrue);
+    expect(state.startTimestampMs, clock.nowMs());
+    expect(state.endTimestampMs, clock.nowMs() + 1500 * 1000);
+    expect(schedules.last, (state.endTimestampMs, TimerMode.pomodoro));
+
+    clock.advance(const Duration(seconds: 30));
+    engine.tick();
+
+    expect(state.remainingSeconds, 1470);
+    expect(pomodoroTicks.last, (1470, 0));
+  });
+
+  test('pause preserves remaining and clears schedule', () {
+    engine.start();
+    clock.advance(const Duration(seconds: 45));
+    engine.pause();
+
+    expect(state.running, isFalse);
+    expect(state.remainingSeconds, 1455);
+    expect(state.endTimestampMs, isNull);
+    expect(schedules.last.$1, isNull);
+    expect(createdTimers.single.cancelled, isTrue);
+
+    // Resuming starts from 1455s
+    engine.start();
+    expect(state.endTimestampMs, clock.nowMs() + 1455 * 1000);
+  });
+
+  test('reset restores full mode duration and pauses', () {
+    engine.start();
+    clock.advance(const Duration(minutes: 5));
+    engine.tick();
+    engine.reset();
+
+    expect(state.running, isFalse);
+    expect(state.remainingSeconds, 1500);
+    expect(state.endTimestampMs, isNull);
+  });
+
+  test('25-minute session completes accurately and transitions to short break',
+      () {
+    engine.start();
+    clock.advance(const Duration(minutes: 25));
+    engine.tick();
+
+    expect(soundCount, 1);
+    expect(completedSessions.length, 1);
+    expect(completedSessions.single.mode, TimerMode.pomodoro);
+    expect(completedSessions.single.durationSeconds, 1500);
+    expect(state.mode, TimerMode.shortBreak);
+    expect(state.remainingSeconds, 300);
+    expect(state.running, isFalse);
+    expect(state.cycleCount, 0);
+  });
+
+  test('cycle math triggers long break after 4th pomodoro', () {
+    for (var i = 0; i < 3; i++) {
+      // Pomodoro -> Short Break
+      engine.skip();
+      expect(state.mode, TimerMode.shortBreak);
+      expect(state.cycleCount, i);
+
+      // Short Break -> Pomodoro (cycleCount increments)
+      engine.skip();
+      expect(state.mode, TimerMode.pomodoro);
+      expect(state.cycleCount, i + 1);
+    }
+
+    // 4th Pomodoro -> Long Break
+    expect(state.cycleCount, 3);
+    expect(TimerEngine.nextModeFor(state, settings), TimerMode.longBreak);
+    engine.skip();
+    expect(state.mode, TimerMode.longBreak);
+    expect(state.remainingSeconds, 900);
+    expect(soundCount, 0); // skip never plays sound
+
+    // Long Break -> Pomodoro (cycleCount increments to 4)
+    engine.skip();
+    expect(state.mode, TimerMode.pomodoro);
+    expect(state.cycleCount, 4);
+  });
+
+  test('longBreakInterval == 0 safely falls back to shortBreak without DivByZero',
+      () {
+    settings = settings.copyWith(longBreakInterval: 0);
+    engine.skip();
+    expect(state.mode, TimerMode.shortBreak);
+  });
+
+  test('autoStartBreak and autoStartPomodoro trigger queued starts', () {
+    settings = settings.copyWith(
+      autoStartBreak: true,
+      autoStartPomodoro: true,
+    );
+
+    engine.start();
+    clock.advance(const Duration(minutes: 25));
+    engine.tick();
+
+    expect(state.mode, TimerMode.shortBreak);
+    expect(state.running, isFalse);
+    expect(queuedAutoStarts.length, 1);
+
+    queuedAutoStarts.removeLast()();
+    expect(state.running, isTrue);
+
+    clock.advance(const Duration(minutes: 5));
+    engine.tick();
+    expect(state.mode, TimerMode.pomodoro);
+    expect(queuedAutoStarts.length, 1);
+    queuedAutoStarts.removeLast()();
+    expect(state.running, isTrue);
+  });
+
+  test('reconcileWithClock catches up background elapsed time without double sound',
+      () {
+    engine.start();
+    // Simulate backgrounding for 10 minutes
+    clock.advance(const Duration(minutes: 10));
+    engine.reconcileWithClock();
+
+    expect(state.running, isTrue);
+    expect(state.remainingSeconds, 900);
+    expect(pomodoroTicks.last, (900, 0));
+
+    // Simulate backgrounding past completion
+    clock.advance(const Duration(minutes: 16));
+    engine.reconcileWithClock();
+
+    expect(soundCount, 0); // silent on background completion
+    expect(completedSessions.length, 1);
+    expect(state.mode, TimerMode.shortBreak);
+  });
+
+  test('syncWithSettings updates duration when paused, ignores when running',
+      () {
+    settings = settings.copyWith(pomodoroLength: 40);
+    engine.syncWithSettings();
+    expect(state.remainingSeconds, 2400);
+
+    engine.start();
+    settings = settings.copyWith(pomodoroLength: 50);
+    engine.syncWithSettings();
+    expect(state.remainingSeconds, 2400);
+  });
+}
