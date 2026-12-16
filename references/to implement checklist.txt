@@ -1,0 +1,65 @@
+To Implement for Tawt;
+
+High-priority adjustments:
+
+Fix light-mode status bar: Switch to dark status bar icons in light mode so clock and battery stay visible.
+
+Remove duplicate reset icon: Keep one reset control; move cycle reset to the ⋮ menu or long-press.
+
+Boost Play button contrast: Make Play solid black/white like the active mode pill.
+
+Clarify task selector: Style current task: none as a clear tappable pill or button.
+
+Use tabular numerals: Lock digit widths with tabularFigures so 25:00 doesn't jitter.
+
+Guard active resets: Hide or lock Reset/Skip while running to prevent accidental session loss. 
+
+For a crisp, high-contrast, minimalist timer like TAWT, you don't need heavy animation bloat—just clean motion, smooth transitions, and tactile feedback. A few great Flutter packages fit that style well:
+
+flutter_animate (or flutter_animate_plus): Lets you chain clean fades, slides, scales, and custom builders onto widgets with minimal boilerplate (widget.animate().fadeIn().scale()), which works great for subtle state shifts like switching between Pomodoro, Short Break, and Long Break.
+
+animations (official Flutter / Material motion package): Gives you ready-made motion patterns like fade through and shared axis transitions when swapping views or opening task/settings sheets without hand-writing custom AnimationControllers for every transition.
+
+haptic_feedback or haptic_kit: Tactile haptics make minimalist UIs feel physical and responsive—especially when starting/pausing a timer, completing a cycle, or using press-and-hold guards to prevent accidental resets.
+
+modal_bottom_sheet: Useful if you turn current task or duration editing into a smooth, draggable bottom sheet with clean scroll/drag behavior instead of cramped inline dialogs.
+
+Built-in Flutter First
+
+Before adding extra dependencies for a simple timer screen, check what Flutter already gives you for free:
+
+AnimatedSwitcher + AnimatedContainer for smooth pill/button color and size transitions.
+
+CustomPaint for a razor-thin progress ring around 25:00 with zero extra package overhead.
+
+FontFeature.tabularFigures() on TextStyle to keep countdown digits rock-steady.
+
+Which part of the app do you want to polish next—the timer ring/animations, task picker sheet, or haptic feedback on controls?
+
+
+
+In horizontal mode, two things stand out: a black bar along the left/top edge in light mode, and a cramped vertical stack that wastes wide screen space and pushes current task: none close to the bottom gesture bar.
+
+1. Fix the Light-Mode Edge / Cutout Bar
+
+Check SafeArea and Scaffold background: In the light screenshot, a black strip appears along the camera/cutout side and top edge. Wrap your root layout in a Scaffold with backgroundColor explicitly set to pure white in light mode and pure black in dark mode, and avoid putting a dark parent container behind a SafeArea that leaves edge gaps.
+
+Verify SystemUiOverlayStyle on orientation change: Re-apply status/navigation bar brightness when the theme or orientation changes so dark icons sit on light bars and light icons sit on dark bars.
+
+Verification: Rotate to landscape in light mode and confirm the entire screen—including cutout/status/navigation edges—renders cleanly in white with legible system icons.
+
+2. Use a Side-by-Side Landscape Layout
+
+Instead of stretching a single vertical column across a wide screen, switch to a responsive two-zone layout (using OrientationBuilder or LayoutBuilder) when width exceeds height:
+
+Left / Primary Zone: Mode pills (Pomodoro, Short Break, Long Break) paired with the large 05:00 countdown and progress indicator.
+
+Right / Control Zone: Cycle status (Cycles: 0 • Next: Pomodoro), transport controls (Reset, Play, Skip), and the task selector (current task: none) with comfortable breathing room above the bottom bar.
+
+Verification: Rotate into landscape and confirm all controls, mode pills, and the task row fit comfortably without scrolling or touching the bottom gesture bar.
+
+3. Keep the T A W T Wordmark Balanced
+
+In horizontal mode, T A W T sits in the bottom-right corner while the ⋮ button sits at top-right. Either hide the corner watermark in landscape to reduce clutter, or place it cleanly inside the control column so it doesn't float near the screen edge.
+
+

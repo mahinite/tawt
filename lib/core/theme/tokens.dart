@@ -4,7 +4,15 @@ import 'package:flutter/material.dart';
 enum LayoutMode { compact, regular, wide, ultraWide }
 
 LayoutMode layoutModeFromSize(Size size) {
-  if (size.height < 600 || size.width < 640) return LayoutMode.compact;
+  final isLandscape = size.width > size.height;
+  final hasSufficientWidthForExpanded = size.width >= 640;
+
+  if (!isLandscape && (size.height < 600 || size.width < 640)) {
+    return LayoutMode.compact;
+  }
+  if (isLandscape && !hasSufficientWidthForExpanded) {
+    return LayoutMode.compact;
+  }
   if (size.width < 1024) return LayoutMode.regular;
   if (size.width < 1440) return LayoutMode.wide;
   return LayoutMode.ultraWide;

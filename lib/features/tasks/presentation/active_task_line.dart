@@ -13,6 +13,7 @@ class ActiveTaskLine extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final activeTask = ref.watch(tasksProvider.select((s) => s.activeTask));
     final colors = context.tawtColors;
+    final hasTask = activeTask != null;
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 360),
@@ -24,46 +25,87 @@ class ActiveTaskLine extends ConsumerWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Flexible(
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: onOpenTasks,
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                    child: Text.rich(
-                      TextSpan(
-                        children: [
-                          TextSpan(
-                            text: 'current task: ',
-                            style: TextStyle(
-                              fontFamily: 'Geist',
-                              fontSize: 14,
-                              color: colors.textMuted,
-                            ),
+                child: Semantics(
+                  button: true,
+                  label: hasTask
+                      ? 'Current task: ${activeTask.title}, tap to change'
+                      : 'No current task, tap to select',
+                  child: Material(
+                    color: colors.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: onOpenTasks,
+                      hoverColor: colors.surfaceActive,
+                      focusColor: colors.surfaceActive,
+                      highlightColor: colors.surfaceActive,
+                      splashFactory: InkRipple.splashFactory,
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 120),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: hasTask
+                                ? colors.borderStrong
+                                : colors.borderSubtle,
+                            width: 1.5,
                           ),
-                          TextSpan(
-                            text: activeTask != null ? activeTask.title : 'none',
-                            style: TextStyle(
-                              fontFamily: 'Geist',
-                              fontSize: 14,
-                              fontWeight: activeTask != null
-                                  ? FontWeight.w500
-                                  : FontWeight.w400,
-                              color: activeTask != null
-                                  ? colors.textPrimary
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text.rich(
+                                TextSpan(
+                                  children: [
+                                    TextSpan(
+                                      text: 'current task: ',
+                                      style: TextStyle(
+                                        fontFamily: 'Geist',
+                                        fontSize: 14,
+                                        color: colors.textMuted,
+                                      ),
+                                    ),
+                                    TextSpan(
+                                      text: hasTask ? activeTask.title : 'none',
+                                      style: TextStyle(
+                                        fontFamily: 'Geist',
+                                        fontSize: 14,
+                                        fontWeight: hasTask
+                                            ? FontWeight.w500
+                                            : FontWeight.w400,
+                                        color: hasTask
+                                            ? colors.textPrimary
+                                            : colors.textFaint,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: hasTask
+                                  ? colors.textSecondary
                                   : colors.textFaint,
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
                     ),
                   ),
                 ),
               ),
-              if (activeTask != null)
+              if (hasTask) ...[
+                const SizedBox(width: 8),
                 Tooltip(
                   message: 'Mark Done',
                   child: InkWell(
@@ -82,6 +124,8 @@ class ActiveTaskLine extends ConsumerWidget {
                     ),
                   ),
                 ),
+              ],
+              const SizedBox(width: 8),
               Tooltip(
                 message: 'Tasks',
                 child: InkWell(
@@ -100,7 +144,7 @@ class ActiveTaskLine extends ConsumerWidget {
               ),
             ],
           ),
-          if (activeTask != null) ...[
+          if (hasTask) ...[
             const SizedBox(height: 6),
             SizedBox(
               width: 200,

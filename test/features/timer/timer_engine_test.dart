@@ -240,4 +240,92 @@ void main() {
     engine.syncWithSettings();
     expect(state.remainingSeconds, 2400);
   });
+
+  test('resetCycleCount resets cycle count to zero without affecting timer', () {
+    // Advance through a few cycles
+    for (var i = 0; i < 3; i++) {
+      engine.skip();
+      engine.skip();
+    }
+    expect(state.cycleCount, 3);
+
+    // Reset cycle count
+    engine.resetCycleCount();
+
+    expect(state.cycleCount, 0);
+    expect(state.mode, TimerMode.pomodoro);
+    expect(state.remainingSeconds, 1500);
+    expect(state.running, isFalse);
+  });
+
+  test('reset timer does not change cycle count', () {
+    // Complete a full cycle: Pomodoro -> Short Break -> Pomodoro (cycleCount = 1)
+    engine.skip(); // Pomodoro -> Short Break
+    engine.skip(); // Short Break -> Pomodoro (cycleCount = 1)
+    expect(state.cycleCount, 1);
+
+    engine.reset();
+    expect(state.cycleCount, 1);
+    expect(state.remainingSeconds, 1500);
+    expect(state.running, isFalse);
+  });
+
+  test('resetCycleCount while timer runs preserves running state and remaining', () {
+    engine.start();
+    clock.advance(const Duration(minutes: 10));
+    engine.tick();
+    expect(state.running, isTrue);
+    expect(state.remainingSeconds, 900);
+    expect(state.cycleCount, 0);
+
+    engine.resetCycleCount();
+
+    expect(state.running, isTrue);
+    expect(state.remainingSeconds, 900);
+    expect(state.cycleCount, 0);
+    expect(state.mode, TimerMode.pomodoro);
+  });
+
+  test('resetCycleCount while timer is paused preserves paused state and remaining', () {
+    engine.start();
+    clock.advance(const Duration(minutes: 10));
+    engine.tick();
+    engine.pause();
+    expect(state.running, isFalse);
+    expect(state.remainingSeconds, 900);
+    expect(state.cycleCount, 0);
+
+    engine.resetCycleCount();
+
+    expect(state.running, isFalse);
+    expect(state.remainingSeconds, 900);
+    expect(state.cycleCount, 0);
+    expect(state.mode, TimerMode.pomodoro);
+  });
+
+  test('resetCycleCount does not change remaining duration or mode', () {
+    settings = settings.copyWith(pomodoroLength: 45);
+    engine.syncWithSettings();
+    engine.start();
+    clock.advance(const Duration(minutes: 15));
+    engine.tick();
+    expect(state.remainingSeconds, 1800);
+    expect(state.mode, TimerMode.pomodoro);
+
+    engine.resetCycleCount();
+
+    expect(state.remainingSeconds, 1800);
+    expect(state.mode, TimerMode.pomodoro);
+  });
+
+  test('resetCycleCount preserves mode across different modes', () {
+    // Complete a pomodoro to get to short break
+    engine.skip();
+    expect(state.mode, TimerMode.shortBreak);
+
+    engine.resetCycleCount();
+
+    expect(state.mode, TimerMode.shortBreak);
+    expect(state.cycleCount, 0);
+  });
 }
