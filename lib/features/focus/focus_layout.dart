@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/tokens.dart';
+import '../timer/presentation/timer_controls.dart';
 
 /// Slotted responsive layout for the Focus screen.
 /// Uses constraint-based sizing and proportional spacers so it adapts cleanly
 /// from compact Android phones to tablets and desktops without overflow.
-/// In expanded layouts (sufficient width), uses a two-zone composition:
-/// TimerZone (mode, timer, cycle) | TaskAndControlsZone (controls, task).
+/// In expanded layouts (sufficient width), uses a hero-timer composition with
+/// vertical control rail on the right.
 class FocusLayout extends StatelessWidget {
   const FocusLayout({
     super.key,
@@ -96,12 +97,14 @@ class FocusLayout extends StatelessWidget {
     BoxConstraints constraints,
     double topPad,
   ) {
+    final colors = context.tawtColors;
     final horizontalPadding = 24.0;
     final maxContentWidth = 1200.0;
     final contentWidth = (constraints.maxWidth - horizontalPadding * 2).clamp(0.0, maxContentWidth);
-    final zoneWidth = contentWidth / 2;
     final availableHeight = constraints.maxHeight;
-    final minRowHeight = 200.0;
+
+    // Determine if we have enough width for vertical control rail
+    final hasVerticalRail = contentWidth > 720;
 
     return Center(
       child: Padding(
@@ -116,39 +119,17 @@ class FocusLayout extends StatelessWidget {
             children: [
               SizedBox(height: topPad),
               Center(child: mode),
-              const SizedBox(height: 32),
+              const SizedBox(height: 24),
+              // Timer hero with integrated task and optional vertical rail
               Flexible(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(minHeight: minRowHeight),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      SizedBox(
-                        width: zoneWidth,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Center(child: timer),
-                            const SizedBox(height: 16),
-                            Center(child: cycle),
-                          ],
-                        ),
-                      ),
-                      SizedBox(
-                        width: zoneWidth,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Center(child: controls),
-                            const SizedBox(height: 24),
-                            Center(child: task),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                child: LayoutBuilder(
+                  builder: (context, rowConstraints) {
+                    if (hasVerticalRail) {
+                      return _buildHeroWithVerticalRail(rowConstraints, colors);
+                    } else {
+                      return _buildHeroWithHorizontalControls(rowConstraints, colors);
+                    }
+                  },
                 ),
               ),
               const SizedBox(height: 36),
@@ -156,6 +137,58 @@ class FocusLayout extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildHeroWithVerticalRail(BoxConstraints constraints, TawtColors colors) {
+    final controlWidth = 80.0;
+    final availableWidth = constraints.maxWidth - controlWidth;
+    final timerAreaWidth = availableWidth;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        // Timer + Task + Cycle area (takes most space)
+        Expanded(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: timerAreaWidth),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Center(child: timer),
+                const SizedBox(height: 16),
+                Center(child: task),
+                const SizedBox(height: 16),
+                Center(child: cycle),
+              ],
+            ),
+          ),
+        ),
+        // Vertical control rail on the right
+        SizedBox(
+          width: controlWidth,
+          child: Center(
+            child: VerticalTimerControls(viewportSize: viewportSize),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHeroWithHorizontalControls(BoxConstraints constraints, TawtColors colors) {
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Center(child: timer),
+        const SizedBox(height: 16),
+        Center(child: task),
+        const SizedBox(height: 16),
+        Center(child: cycle),
+        const SizedBox(height: 24),
+        Center(child: controls),
+      ],
     );
   }
 }

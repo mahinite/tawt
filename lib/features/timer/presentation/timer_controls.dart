@@ -57,6 +57,59 @@ class TimerControls extends ConsumerWidget {
   }
 }
 
+class VerticalTimerControls extends ConsumerWidget {
+  const VerticalTimerControls({super.key, required this.viewportSize});
+
+  final Size viewportSize;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isRunning = ref.watch(timerProvider.select((s) => s.running));
+    final notifier = ref.read(timerProvider.notifier);
+    final colors = context.tawtColors;
+    final iconSize = TawtFluid.controlIconSize(viewportSize);
+    final mainIconSize = TawtFluid.controlMainIconSize(viewportSize);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+      decoration: ShapeDecoration(
+        color: colors.controlContainerFill,
+        shape: StadiumBorder(
+          side: BorderSide(color: colors.border, width: 1.5),
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _SecondaryControlButton(
+            tooltip: 'Reset Timer',
+            icon: Icons.refresh_rounded,
+            iconSize: iconSize,
+            color: colors.textPrimary,
+            onTap: notifier.reset,
+          ),
+          const SizedBox(height: 10),
+          _PrimaryControlButton(
+            tooltip: isRunning ? 'Pause Timer' : 'Start Timer',
+            icon: isRunning ? Icons.pause_rounded : Icons.play_arrow_rounded,
+            iconSize: mainIconSize,
+            colors: colors,
+            onTap: notifier.toggle,
+          ),
+          const SizedBox(height: 10),
+          _SecondaryControlButton(
+            tooltip: 'Skip',
+            icon: Icons.skip_next_rounded,
+            iconSize: iconSize,
+            color: colors.textPrimary,
+            onTap: notifier.skip,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _SecondaryControlButton extends StatelessWidget {
   const _SecondaryControlButton({
     required this.tooltip,
