@@ -8,20 +8,16 @@ class TaskItem extends StatelessWidget {
     super.key,
     required this.task,
     required this.isActive,
-    required this.onSelect,
+    required this.onEdit,
     required this.onComplete,
     required this.onDelete,
-    required this.onMoveUp,
-    required this.onMoveDown,
   });
 
   final Task task;
   final bool isActive;
-  final VoidCallback onSelect;
+  final VoidCallback onEdit;
   final VoidCallback onComplete;
   final VoidCallback onDelete;
-  final VoidCallback onMoveUp;
-  final VoidCallback onMoveDown;
 
   @override
   Widget build(BuildContext context) {
@@ -43,22 +39,38 @@ class TaskItem extends StatelessWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // Drag handle
+              Padding(
+                padding: const EdgeInsets.only(right: 8, top: 2),
+                child: Icon(
+                  Icons.drag_indicator_rounded,
+                  size: 20,
+                  color: colors.textFaint,
+                ),
+              ),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      task.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: 'Geist',
-                        fontSize: 15,
-                        fontWeight: FontWeight.w500,
-                        decoration:
-                            isCompleted ? TextDecoration.lineThrough : null,
-                        color:
-                            isCompleted ? colors.textFaint : colors.textPrimary,
+                    InkWell(
+                      onTap: onEdit,
+                      borderRadius: BorderRadius.circular(8),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Text(
+                          task.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: 'Geist',
+                            fontSize: 15,
+                            fontWeight: FontWeight.w500,
+                            decoration:
+                                isCompleted ? TextDecoration.lineThrough : null,
+                            color:
+                                isCompleted ? colors.textFaint : colors.textPrimary,
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 4),
@@ -77,23 +89,6 @@ class TaskItem extends StatelessWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (!isCompleted && !isActive)
-                    Tooltip(
-                      message: 'Select Task',
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: onSelect,
-                        child: SizedBox(
-                          width: 40,
-                          height: 40,
-                          child: Icon(
-                            Icons.play_circle_outline_rounded,
-                            size: 20,
-                            color: colors.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
                   if (!isCompleted)
                     Tooltip(
                       message: 'Mark Done',
@@ -125,26 +120,17 @@ class TaskItem extends StatelessWidget {
                     ),
                     onSelected: (value) {
                       switch (value) {
-                        case 'up':
-                          onMoveUp();
-                        case 'down':
-                          onMoveDown();
+                        case 'edit':
+                          onEdit();
                         case 'delete':
                           onDelete();
                       }
                     },
                     itemBuilder: (_) => [
                       PopupMenuItem(
-                        value: 'up',
+                        value: 'edit',
                         child: Text(
-                          'Move Up',
-                          style: TextStyle(color: colors.textPrimary),
-                        ),
-                      ),
-                      PopupMenuItem(
-                        value: 'down',
-                        child: Text(
-                          'Move Down',
+                          'Edit',
                           style: TextStyle(color: colors.textPrimary),
                         ),
                       ),

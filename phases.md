@@ -26,6 +26,159 @@ For each phase:
 7.  Review the diff and verify the acceptance criteria.
 8.  Only then move to the next phase.
 
+## Current project status and locked product decisions (2026-12-17)
+
+This section supersedes older provisional notes wherever they conflict.
+It records decisions already made with the product owner; Nemotron must
+implement them rather than reopening them. Do not infer that a phase is
+complete merely because an earlier report said so.
+
+### Engineering baseline
+
+- Phase 0A/0B decisions are closed and approved. Preserve the existing
+  Flutter/Dart + Riverpod 3 architecture.
+- No new dependencies in Phases 0–4. Use native Flutter animation APIs.
+  `animations`, `flutter_animate`/`flutter_animate_plus`, and
+  `flutter_svg` remain deferred; `dynamic_color` is rejected. Rive is a
+  conditional future choice for authored state-driven scenes.
+- Use `CustomPainter`/Flutter tickers for appropriate 2D particle work
+  and `FragmentProgram` for GLSL shaders. Implement any CPU fallback
+  explicitly; do not assume one is generated automatically. Do not
+  claim shaders are inherently faster. Do not create a universal
+  environment renderer.
+- `wakelock_plus` is deferred unless a keep-awake requirement is approved
+  and actual SDK/minSdk/build compatibility is verified.
+- Timer calculations remain timestamp/wall-clock based, not frame- or
+  tick-count based. Preserve the current feature-oriented architecture.
+
+### Phase 1 implementation status
+
+The first Phase 1 implementation/correction report described a
+constraint-driven two-zone landscape layout, Android edge-to-edge/system
+bar handling, and separate timer-reset and cycle-count-reset actions.
+The product owner reviewed screenshots. The two-zone layout is now
+visible, but the result still needs a deliberate landscape design pass.
+A landscape task-panel overflow of approximately 47 px was visible, and
+a black strip remains visible in landscape light mode with root cause
+unconfirmed. Do not mark these as fixed without reproducing and verifying
+them. The screenshots did not include a complete light-theme verification
+set.
+
+Important reset distinction: resetting the current timer and resetting
+the completed Pomodoro cycle count are separate operations. Preserve
+both where their respective controls are exposed; do not remove one
+merely to make the interface look less duplicated.
+
+### Locked task and navigation behavior
+
+- The Tasks page is a full-screen mobile page/route, not a bottom sheet
+  or dialog. Settings is also a full-screen mobile page/route. Provide a
+  visible back control and support Android system back gesture/button
+  and accessibility back navigation. Navigation back returns to Focus
+  without resetting or losing timer state. Desktop/web presentation
+  may use an appropriate dialog/panel/navigation treatment later; do
+  not force the mobile interaction onto every form factor.
+- Tapping the active-task display on Focus opens the Tasks page. The
+  ordered Active task list is the single source of truth for the current
+  task: its first item is current. There is no separate tap-to-select
+  action on task rows. Reordering changes which task is current.
+- Tasks page has Active and Completed tabs. Completed tasks remain in
+  Completed until explicitly deleted. Provide a confirmed Delete all
+  action for completed tasks. Completing a task removes it from Active
+  and offers a temporary Undo action that restores its prior queue
+  position/status. The completion-undo timeout is not yet specified.
+- Active tasks are ordered top-to-bottom by priority and can be
+  reordered by drag-and-drop; do not add up/down buttons. Each row has a
+  three-dot menu with Edit and Delete. Completion is a distinct action,
+  not the same as editing. Quick-add is an inline field at the top of
+  Active tasks with minimal input and a sensible default duration.
+  Tapping an existing task opens a dedicated editor for its name,
+  allocated duration, and other supported properties.
+- Deleting the current task pauses Pomodoro, removes that task, and
+  promotes the next active task to current. Offer Undo. Undo restores
+  the deleted task at its exact former position, restores its previous
+  remaining countdown and accumulated focus time, and restores the
+  prior current-task state. Pomodoro remains paused; Undo never silently
+  resumes it.
+- Deleting a non-current task does not pause Pomodoro. Offer Undo and
+  restore its exact former queue position and task timing data.
+- Task deletion uses one snackbar/undo opportunity only. It represents
+  the latest deletion; no stacked snackbars and no undo history. A new
+  deletion replaces the previous deletion's undo opportunity and resets
+  a 5-second timeout. Undo restores only the latest deleted task. Once
+  replaced or timed out, the earlier deletion is committed. Style the
+  snackbar in Tawt's restrained monochrome visual language.
+- If the current task changes because the user manually drags another
+  task to the top while the current task is running, preserve the
+  interrupted task's remaining time and accumulated focus time, make
+  the new first task current, and pause Pomodoro. Do not start the new
+  task timer until the user returns to Focus and presses Play. If the
+  reorder does not change the first task, do not pause. This manual
+  intervention behavior is distinct from automatic advancement after
+  completion/expiry.
+
+### Locked global task-timing behavior
+
+Task timing mode and task advancement mode are global settings, not
+per-task settings, and appear in this order:
+
+1. Task timer mode: Timer or Stopwatch.
+2. Task advancement: Auto advance or Manual advance.
+
+- Auto advance permits Timer only. Stopwatch is disabled with a clear
+  explanation while Auto advance is selected. Manual advance permits
+  either Timer or Stopwatch. Auto + Stopwatch is unavailable.
+- Task timing runs only during active Pomodoro focus. It pauses whenever
+  Pomodoro is paused or in a break. The main Pomodoro Play/Pause is the
+  only pause control; there is no separate task-timer pause button.
+- Auto + Timer: when the task allocation expires, mark the task
+  completed and advance immediately. Start/resume the next task timer
+  immediately if Pomodoro focus is running. Do not pause Pomodoro. If
+  no active task remains, show the empty-task Focus state while
+  Pomodoro continues.
+- Manual + Timer: when the allocation reaches zero, keep the task
+  current, notify the user, and show an overtime counter such as
+  `+MM:SS`. Overtime accrues only during active Pomodoro focus and
+  pauses with Pomodoro. Do not auto-complete the task. The user marks
+  it complete manually.
+- Manual + Stopwatch: accumulate focused elapsed time until the user
+  manually completes the task.
+- Completing a task manually advances immediately to the next task if
+  one exists. If Pomodoro focus is running, the next task timer starts
+  immediately; if Pomodoro is paused or in a break, it waits until
+  focus resumes. The Pomodoro itself never pauses because a task was
+  completed or auto-advanced.
+- If the user completes a timed task before its allocation expires,
+  record only actual focused time; discard unused allocation. Example:
+  a 30-minute allocation completed after 12 minutes records 12 minutes.
+- Preserve each task's remaining countdown and accumulated stopwatch/
+  focus time when switching away and returning. Editing an allocation
+  preserves accumulated actual time. Example: 30-minute estimate with
+  12 minutes spent, changed to 45 minutes, leaves 33 minutes. If the
+  new estimate is below already accumulated time, enter overtime in
+  Manual + Timer mode. Preserve estimated duration and actual focused
+  duration separately for future statistics.
+- Record actual focus time durably across sessions. Avoid deriving it
+  from task creation timestamps or relying on UI tick frequency.
+
+### Decisions intentionally not invented
+
+The following details still require product-owner input or a later
+explicit design decision. Nemotron must not silently choose them:
+
+- Whether completed-task Undo has the same 5-second window as deletion
+  Undo, and whether completion Undo shares the same single snackbar
+  channel with deletion Undo.
+- Exact notification/sound choices and wording for manual timer expiry.
+- Whether task duration can be zero, the allowed duration range/step,
+  and how invalid/empty quick-add input is handled.
+- Exact task properties beyond name and allocated duration.
+- Behavior when a task is deleted/reordered while Pomodoro is already
+  paused or in a break, beyond the explicit rules above. Preserve the
+  existing paused/break state unless a necessary transition is proposed
+  and approved.
+- Exact completed-task retention limits and any statistics UI.
+
 ## Global rules for every Nemotron task
 
 These rules apply to every prompt below.
@@ -51,60 +204,8 @@ These rules apply to every prompt below.
     tests run, results, and remaining risks.
 -   Do not commit or push unless explicitly asked.
 -   Keep changes small enough to review and revert.
--   Treat the accepted Phase 0B decisions in this document as the current
-    product-owner baseline. Nemotron may challenge a decision with new
-    evidence, but must not silently change it or install a dependency.
--   Separate source-level correctness, test evidence, emulator evidence,
-    and real-device evidence. Never present one as another.
 
 ------------------------------------------------------------------------
-
-## Current technical baseline (approved direction)
-
-These are the working decisions from the Phase 0 review. They are not a
-blanket instruction to implement every item immediately.
-
-| Area | Current decision |
-|---|---|
-| State management | Keep Riverpod 3. |
-| Standard UI motion | Use native Flutter animation APIs. |
-| `animations` package | Defer; reconsider only for a concrete transition need and after SDK compatibility is checked. |
-| `flutter_animate` / `flutter_animate_plus` | Defer; native APIs are sufficient for the current foundation. |
-| Rive | Use later for authored, state-driven vector scenes when a real use case exists; do not add it now. |
-| Particle effects | Prefer a focused native `CustomPainter` + ticker implementation when appropriate. |
-| GLSL shaders | Use Flutter's `FragmentProgram` workflow for effects that genuinely benefit from procedural GPU rendering. |
-| `flutter_svg` | Defer until the asset pipeline has an actual SVG requirement. |
-| `wakelock_plus` | Evaluate later against the actual Flutter/Dart/Gradle/Kotlin toolchain and product requirement. |
-| `dynamic_color` | Do not adopt for the current monochrome theme direction. |
-| New dependencies now | Zero. Any future addition requires a specific use case, compatibility review, and explicit approval. |
-
-### Technical guardrails
-
--   Flutter's documented runtime shader workflow uses GLSL `.frag`
-    assets declared under `flutter.shaders` in `pubspec.yaml`, then
-    loaded with `FragmentProgram.fromAsset()`. Do not invent or rely on
-    an app-level `Shader.compileToSpirV` API for this workflow.
--   A CPU `CustomPainter` fallback is not generated automatically for a
-    shader. If graceful fallback is required, design and implement it
-    explicitly.
--   Reuse loaded `FragmentProgram` objects and shader resources where
-    appropriate. Do not construct shader programs or other heavyweight
-    resources every frame.
--   Do not claim shaders are inherently faster than `CustomPainter`.
-    Dart painting work, rasterization, and GPU execution have different
-    costs; profile the actual effect on target hardware.
--   Do not impose universal particle-count limits without measurements.
-    Bound the implementation sensibly, then benchmark on representative
-    devices.
--   `ImageFilter.shader` has renderer-specific support constraints;
-    do not generalize its support to every shader use case. Verify the
-    exact Flutter API and target renderer before relying on it.
--   Rive, particle simulation, and fragment shaders solve different
-    problems. Choose per effect rather than forcing one rendering model.
--   Recheck current package versions, licensing, SDK requirements, and
-    native build constraints before any later installation. Prior
-    compatibility notes are not a substitute for inspecting the current
-    repository toolchain.
 
 # Phase 0 --- Baseline audit and technical decisions
 
@@ -288,44 +389,6 @@ This phase has two parts:
 > Do not install anything. Do not add a package merely because it is
 > popular. End with explicit decisions that require product-owner
 > approval.
->
-> ### Required technical accuracy checks
->
-> - Describe Flutter's documented GLSL workflow using `.frag` assets,
->   `flutter.shaders`, and `FragmentProgram.fromAsset()`.
-> - Do not refer to an app-level `Shader.compileToSpirV` API unless you
->   can identify a real, documented public API and explain its role.
-> - State clearly that a CPU fallback must be implemented separately;
->   it is not automatic.
-> - Distinguish UI-thread Dart work, raster-thread work, and GPU work.
->   Do not claim shaders are universally faster than CustomPainter.
-> - Do not give a universal maximum particle count. Recommend profiling
->   a bounded prototype on representative hardware.
-> - Explain renderer/platform limitations for the exact shader APIs
->   proposed, including the narrower support constraints of
->   `ImageFilter.shader` where relevant.
-> - Explain Rive's current licensing and export/pricing limitations
->   accurately. Do not repeat outdated MAU thresholds or pricing claims;
->   identify what must be rechecked before adoption.
-> - Resolve package compatibility using the actual repository's
->   `pubspec.yaml`, lockfile, Flutter/Dart versions, Android Gradle
->   Plugin, Gradle wrapper, Kotlin, Java, and target platforms.
-> - Explicitly compare recommendations against the current technical
->   baseline in this document. If you disagree, present evidence and
->   wait for product-owner approval before changing the baseline.
->
-## Current Phase 0B decisions
->
-> The current working decision is: native Flutter animations now;
-> `animations`, `flutter_animate_plus`, and `flutter_svg` deferred; Rive
-> for a later authored-scene use case; CustomPainter + ticker for
-> suitable particle systems; FragmentProgram/GLSL for suitable
-> procedural effects; `wakelock_plus` evaluated only when required; and
-> `dynamic_color` not adopted. No new dependencies are approved for
-> immediate installation.
->
-> These decisions do not remove the need to verify compatibility again
-> when a specific later phase actually needs a package.
 
 ## Mahin's testing in Phase 0
 
@@ -357,11 +420,9 @@ different purposes.
 architecture without evidence. - Suggests installing many packages
 before identifying a use case. - Claims a shader is required for rain or
 leaves. - Claims a manifest permission guarantees the permission is
-granted. - Treats shaders as automatically faster than CustomPainter or
-invents a universal particle limit. - Claims Flutter automatically
-supplies a CPU fallback for a fragment shader. - Proposes changing timer
-logic during UI work without a separate correctness plan. - Gives
-generic Flutter advice without connecting it to Tawt's actual files.
+granted. - Proposes changing timer logic during UI work without a
+separate correctness plan. - Gives generic Flutter advice without
+connecting it to Tawt's actual files.
 
 **Exit gate:** Audit accepted, package decisions recorded,
 implementation scope approved.
@@ -385,8 +446,9 @@ with timer engine rewrites, persistence changes, or ambient effects.
     and dark themes.
 2.  Identify and eliminate the landscape edge strip at its actual
     source.
-3.  Remove the duplicate reset affordance while preserving the intended
-    cycle information and reset behavior.
+3.  Clarify the separate reset operations: current timer reset and
+    completed Pomodoro cycle-count reset are distinct actions. Preserve
+    both semantics and avoid presenting confusing duplicate controls.
 4.  Make the current-task selector visibly interactive and accessible.
 5.  Design a true expanded/landscape two-zone layout.
 
@@ -409,13 +471,6 @@ The expanded composition should have a deliberate hierarchy and safe
 spacing. It must not simply rotate or compress the portrait layout.
 Define behavior for narrow landscape windows and large portrait windows
 based on available space.
-
-Keep this implementation deliberately small: use the available
-constraints (for example, `LayoutBuilder`) to select the compact or
-expanded composition. Do not create a generalized responsive-layout
-framework or central breakpoint package in this phase. Phase 2 may
-centralize breakpoints only if multiple components genuinely need the
-same rules.
 
 ## Nemotron prompt --- Phase 1
 
@@ -442,7 +497,7 @@ same rules.
 > 2.  A dark strip appears along an edge in landscape light mode.
 > 3.  Duplicate reset controls exist in the cycles indicator and beside
 >     the play control.
-> 4.  The current-task selector does not look interactive.
+> 4.  The current-task entry point does not look interactive enough.
 > 5.  Landscape uses a vertically stacked portrait-style layout rather
 >     than a two-zone composition.
 >
@@ -454,16 +509,14 @@ same rules.
 > -   Inspect edge-to-edge behavior, system-bar color, root backgrounds,
 >     safe areas, and orientation-specific constraints before changing
 >     anything.
-> -   Keep exactly one clear reset action. Do not accidentally remove
->     cycle information or alter reset semantics.
+> -   Preserve the distinct current-timer reset and cycle-count reset
+>     operations. Do not remove either operation to satisfy a superficial
+>     one-icon rule; give each a clear label/tooltip and appropriate
+>     confirmation where destructive.
 > -   Give the task selector clear affordance, hit area, focus/hover
 >     feedback where supported, and appropriate semantics.
 > -   Use constraint-driven responsive composition. Do not rely solely
 >     on `OrientationBuilder` or a fixed orientation flag.
-> -   Keep responsive logic local and minimal in this phase. Use the
->     actual available constraints; do not create a general breakpoint
->     framework or shared responsive abstraction prematurely. Phase 2
->     can centralize genuinely repeated rules after evidence of reuse.
 > -   Preserve the existing timer behavior and provider architecture.
 > -   Do not add dependencies.
 > -   Do not introduce decorative animation as part of this phase.
@@ -562,6 +615,253 @@ and relevant layouts; no regression to core focus controls.
 
 ------------------------------------------------------------------------
 
+# Phase 1B --- Focus experience, Tasks page, and task management UX
+
+## Summary
+
+**Goal:** Complete the responsive Focus experience and build the agreed
+user-facing task-management workflow before changing the deeper task
+timing model. This phase establishes navigation and interaction
+contracts; it must not invent new task business rules.
+
+### Scope and order
+
+1. **Landscape Focus redesign:** Treat landscape as a designed
+   composition, not a portrait screen stretched sideways. Make the
+   timer the visual hero; place the current task close to/above the
+   timer hierarchy; use a vertical Play/Pause/Skip control rail where
+   space supports it; give the task area a deliberate position; adapt
+   the mode selector to available width. Do not add a circular progress
+   ring. A subtle low-contrast hairline progress indicator is acceptable
+   only if its accuracy is tied to the actual timer state.
+2. **Responsive and overflow correctness:** Fix the observed 47 px
+   landscape task-panel overflow. Investigate the black strip in
+   landscape light mode at its actual source. Verify light/dark, compact/
+   expanded widths, safe areas, gesture insets, and text scaling.
+3. **Keyboard stability:** Fix task/settings text-field keyboard-open
+   jitter by correcting resize/inset/layout behavior. Do not disguise
+   layout instability with extra animation. Input must remain stable as
+   the Android keyboard enters and exits.
+4. **Full-screen navigation:** Implement mobile Tasks and Settings as
+   full-screen routes/pages. Preserve the timer while navigating.
+   Support visible back, Android back gesture/button, and accessibility
+   back. Tapping the current-task display opens Tasks.
+5. **Task list and editor:** Implement Active/Completed tabs, inline
+   quick-add, dedicated edit page/surface, three-dot Edit/Delete menu,
+   distinct completion action, and top-to-bottom drag reordering. The
+   first Active task is the current task; do not add separate selection
+   state or tap-to-select behavior.
+6. **Undo and completed management:** Completed tasks persist in the
+   Completed tab until deleted. Provide confirmed Delete all. Completion
+   offers a temporary Undo. Deletion follows the locked single-level
+   latest-deletion-only 5-second snackbar behavior.
+7. **Manual reorder interruption:** If drag reorder changes the current
+   task while Pomodoro is running, preserve the interrupted task's
+   timing, promote the new first task, and pause Pomodoro. The new task
+   does not start until the user presses Play. No pause if the first task
+   did not change.
+
+### Nemotron prompt --- Phase 1B
+
+> Implement Phase 1B of Tawt: responsive Focus experience and the agreed
+> Tasks/Settings navigation and task-management UX.
+>
+> **Read the `Current project status and locked product decisions`
+> section in `phases.md` first. Those decisions are product requirements,
+> not suggestions.** Reinspect the current branch and screenshots; do
+> not assume old audit findings remain true.
+>
+> **Plan first:** report exact files, route/state impact, layout plan,
+> task-list interaction model, risks, and tests. Stop for approval if
+> implementation requires changing timer/task domain semantics, adding
+> dependencies, migrating persisted data, or expanding scope.
+>
+> **Focus and responsive UI:**
+> - Create a deliberate landscape composition with timer as the visual
+>   hero, current task integrated into its hierarchy, and a vertical
+>   control rail where constraints allow. Adapt rather than merely
+>   rotate the portrait layout. Keep the mobile portrait experience
+>   coherent.
+> - Do not add a circular progress ring. If a hairline progress cue is
+>   used, it must be driven by accurate elapsed/remaining state, not an
+>   approximate animation.
+> - Fix the confirmed landscape task-panel overflow and investigate the
+>   landscape light-mode black strip from root cause. Do not hide it with
+>   arbitrary padding or a black overlay.
+> - Fix keyboard-open/close jitter using correct Flutter view insets and
+>   resize behavior. Do not add motion to mask the problem.
+> - Preserve distinct timer reset and cycle-count reset semantics.
+>
+> **Navigation and tasks:**
+> - Mobile Tasks and Settings are full-screen pages/routes, not bottom
+>   sheets/dialogs. Provide visible back navigation and support platform
+>   back gesture/button and accessibility. Navigation must not reset the
+>   timer. Use appropriate desktop/web presentation without forcing
+>   mobile UI patterns onto larger screens.
+> - Focus current-task display opens Tasks. First item in Active is the
+>   current task; list order is the only current-task source of truth.
+>   Do not add row-tap selection.
+> - Implement Active and Completed tabs; completed tasks remain until
+>   deleted; Delete all requires confirmation.
+> - Implement inline quick-add with minimal fields and a sensible
+>   default duration; tapping a task opens a dedicated editor. Include
+>   task name and allocated duration. Keep completion distinct from edit.
+> - Add a three-dot Edit/Delete menu per task. Support drag-and-drop
+>   priority ordering; do not add up/down buttons.
+> - Completion removes from Active and provides a temporary Undo that
+>   restores prior status and queue position. Do not invent timeout or
+>   shared-snackbar semantics for completion Undo; report the unresolved
+>   design point if implementation requires it.
+> - Deleting current task pauses Pomodoro, promotes next task, and shows
+>   Undo. Undo restores exact position, prior current-task state,
+>   remaining countdown, and accumulated focus time; Pomodoro remains
+>   paused. Deleting a non-current task does not pause Pomodoro.
+> - Deletion Undo is one-level only: a single snackbar, latest deletion
+>   only, 5-second timeout. A later deletion replaces the earlier undo
+>   opportunity and resets the timeout. No stacked snackbars or undo
+>   history. Style it in Tawt's monochrome language.
+> - If reorder changes the first task while focus is running, preserve
+>   old task timing, make the new first task current, and pause Pomodoro.
+>   Do not start the new task until Play is pressed. If the first task
+>   does not change, do not pause.
+>
+> **Constraints:** preserve Riverpod 3 and existing architecture; no new
+> dependencies; do not implement the task timing modes in this phase; do
+> not rewrite timer engine/persistence; do not fabricate unresolved
+> product choices; do not silently change data formats. Separate UI
+> state from durable task domain state where appropriate, but propose
+> any domain changes before implementing them.
+>
+> **Tests and report:** add widget/navigation tests for back behavior and
+> timer preservation; task list ordering/current-task behavior; edit vs
+> complete; deletion and Undo; current-task deletion pause/restore;
+> non-current deletion without pause; latest-only replacement and 5s
+> timeout (use a controllable clock); reorder interruption; and layout
+> overflow. Test keyboard transitions, both themes, portrait/landscape,
+> text scaling, and narrow/expanded constraints. Report changed files,
+> tests, screenshots, unresolved decisions, and real-device checks still
+> required.
+
+## Mahin's testing in Phase 1B
+
+- Navigate Focus → Tasks → back using visible back, Android gesture, and
+  system button; confirm the Pomodoro state is unchanged.
+- Open Settings, edit a field with keyboard open/close, and check for
+  jumping, clipping, focus loss, or delayed text.
+- Check Focus in portrait and landscape, light and dark. Verify timer
+  hierarchy, vertical controls where intended, mode selector, safe
+  areas, and no overflow.
+- Add, edit, reorder, complete, and delete tasks. Confirm first Active
+  item is always current and there is no separate selection state.
+- Delete current task while running; confirm pause, promotion, and Undo
+  restoring exact order/timing without resuming.
+- Delete a non-current task while running; confirm Pomodoro continues.
+- Delete C then D quickly; confirm only D is undoable. Confirm a new
+  deletion resets the 5-second window.
+- Drag a different task to the top during focus; confirm interruption
+  and deferred start until Play. Drag without changing the first item;
+  confirm no pause.
+- Confirm completed tasks remain in Completed and Delete all asks for
+  confirmation.
+
+**Exit gate:** responsive layouts have no known overflow; navigation
+works without timer loss; the agreed task workflows pass automated and
+manual checks; no unapproved task timing semantics were introduced.
+
+------------------------------------------------------------------------
+
+# Phase 1C --- Task timing modes and focus-time accounting
+
+## Summary
+
+**Goal:** Implement the agreed global Timer/Stopwatch and Auto/Manual
+advancement behavior, with accurate per-task focus accounting. This is
+a domain and persistence phase, not a visual redesign.
+
+### Required behavior
+
+Implement the complete `Locked global task-timing behavior` section
+above. In particular, distinguish estimated allocation, remaining
+countdown, accumulated actual focus time, and overtime. Task time runs
+only while Pomodoro is actively in a focus session. Breaks and paused
+Pomodoro sessions stop task time.
+
+### Nemotron prompt --- Phase 1C
+
+> Implement Phase 1C of Tawt: global task timing modes, advancement
+> behavior, and durable task focus-time accounting. Read all locked
+> task timing and navigation decisions in `phases.md` first.
+>
+> **Plan before editing.** Trace current task models, repositories,
+> notifier/provider flows, timer engine, persistence format, and every
+> event that starts/pauses/resumes/completes/interrupts a task. Propose
+> the smallest domain model and exact files. Identify data migration
+> requirements and tests. Stop for approval before any destructive or
+> incompatible migration, dependency addition, or broad rewrite.
+>
+> **Implement:**
+> 1. Global task timer mode (Timer/Stopwatch) and advancement mode
+>    (Auto/Manual), with Auto + Stopwatch unavailable and explained in
+>    Settings. Keep settings global, not per-task.
+> 2. Timer task mode: preserve allocated estimate, remaining countdown,
+>    actual focused elapsed time, and overtime as distinct concepts.
+>    Manual mode stays current at zero and counts overtime only during
+>    active Pomodoro focus. Auto mode completes and advances at zero.
+> 3. Stopwatch task mode: accumulate actual focused time until manual
+>    completion. It is only selectable with Manual advancement.
+> 4. Couple task timing to Pomodoro focus state only. No separate task
+>    pause control. Never accrue during breaks or paused sessions.
+> 5. Manual completion advances immediately. Start next task timing
+>    immediately only if Pomodoro focus is running; otherwise wait until
+>    focus resumes. Auto expiry advances without pausing Pomodoro. Empty
+>    queue leaves Pomodoro running and Focus task area empty.
+> 6. Early manual completion records actual elapsed focus only, not the
+>    unused allocation. Editing estimate preserves actual elapsed;
+>    recompute remaining or overtime according to the locked examples.
+> 7. Preserve each task's remaining/elapsed state across switching,
+>    reorder interruption, app lifecycle, and process restart.
+> 8. Make completion/advancement idempotent so duplicate timer events
+>    cannot complete or advance multiple tasks.
+>
+> **Reliability constraints:** use timestamp-based accounting and an
+> injected/fake clock for tests. Do not count UI ticks. Define durable
+> persistence/flush points so progress survives expected interruptions
+> without writing excessively. Preserve backward compatibility with
+> existing task data. Do not derive focus time from created-at or
+> modified-at timestamps. No background service unless separately
+> justified and approved.
+>
+> **Required tests:** Auto+Timer expiry and immediate advance; Manual+
+> Timer expiry/overtime and no auto-completion; Manual+Stopwatch; no
+> accumulation during breaks/paused states; pause/resume boundaries;
+> early completion actual-time recording; allocation edit examples;
+> interrupted task restore; switching away/back; process restart; empty
+> queue; manual completion while focus running/paused/in break; duplicate
+> expiry/completion events; migration from existing stored tasks. Use a
+> fake clock.
+>
+> Report state model, invariants, migration strategy, exact changed files,
+> tests, and any edge case needing product-owner decision. Do not make
+> unapproved decisions about zero durations, limits, or notification
+> wording.
+
+## Mahin's testing in Phase 1C
+
+Use test configuration or a dedicated debug-only short duration; do not
+change production defaults merely for testing. Verify all four settings
+combinations, including the disabled Stopwatch explanation in Auto.
+Run a task across multiple Pomodoro focus sessions with a break between
+them; confirm task time pauses during break and resumes on Play. Test
+manual overtime, early completion, changing estimates, reorder
+interruption, process restart, and empty queue. Compare displayed
+actual focus time with a controlled test timeline.
+
+**Exit gate:** task timing follows the approved state machine, all
+accounting tests pass with a fake clock, persisted data survives tested
+interruptions, and no task time accrues outside active Pomodoro focus.
+
+------------------------------------------------------------------------
+
 # Phase 2 --- Shared UI foundations and approved technology stack
 
 ## Summary
@@ -578,13 +878,9 @@ not install every candidate. Adopt only the approved packages.
     transitions.
 -   Reduced-motion behavior.
 -   Consistent responsive breakpoints and composition conventions.
--   A clear, proportionate asset strategy for icons, fonts, and any
-    currently required vector formats; document future Rive assets only
-    if useful.
--   A minimal rendering boundary for future CustomPainter and shader
-    effects, without implementing a renderer or ambient system.
--   No premature ambient-effect engine, universal animation framework,
-    effect registry, or speculative package wrappers.
+-   A clear asset strategy for icons, fonts, SVG, and future Rive files.
+-   A rendering boundary for future CustomPainter and shader effects.
+-   No premature ambient-effect engine yet.
 
 ### Possible structure
 
@@ -630,14 +926,10 @@ consumer.
 >     platform/accessibility information.
 > 3.  Establish responsive layout conventions and shared breakpoints
 >     only where multiple features need them.
-> 4.  Document or implement the asset conventions for fonts, icons, and
->     vector formats that the current project actually uses. Record how
->     future Rive assets would be organized only if it adds practical
->     value; do not add Rive now.
-> 5.  Establish only a minimal rendering boundary or documented
->     convention for future CustomPainter and FragmentProgram work.
->     Do not implement ambient effects, a shader loader framework, or a
->     generic renderer registry in this phase.
+> 4.  Document or implement the asset conventions for fonts, icons, SVG,
+>     and future Rive assets.
+> 5.  Establish a minimal rendering boundary for future CustomPainter
+>     and shader work without implementing ambient effects.
 > 6.  Apply the shared conventions to a small number of representative
 >     components only if doing so proves the design works.
 >
@@ -649,11 +941,8 @@ consumer.
 > -   Avoid a global animation framework that hides ordinary Flutter
 >     APIs.
 > -   Do not centralize every one-off animation.
-> -   Do not create speculative plugin wrappers, generic effect
->     registries, or a universal ambient-rendering framework.
-> -   Do not install shader, particle, or Rive packages simply to prepare
->     for hypothetical future use. Flutter's built-in APIs are the
->     starting point; any package needs a concrete approved use case.
+> -   Do not create speculative plugin wrappers or generic effect
+>     registries.
 > -   Do not change timer behavior.
 > -   Keep the system testable and straightforward for a Flutter
 >     developer to maintain.
@@ -679,11 +968,10 @@ consumer.
     nonessential movement is reduced.
 -   Check that the new tokens are actually used by components rather
     than existing only as unused constants.
--   Confirm any responsive rules work around their actual thresholds;
-    verify that shared breakpoints exist only where genuinely reused.
--   Verify fonts and any vector assets the project actually uses render
-    correctly on Android and web if web is in scope. Do not add SVG or
-    Rive solely to test a hypothetical pipeline.
+-   Confirm responsive breakpoints work at widths around their
+    thresholds.
+-   Verify fonts and SVG assets render correctly on Android and web if
+    web is in scope.
 -   Check that no new package causes build or startup regressions.
 
 ## What to look for in Nemotron's output
@@ -779,9 +1067,7 @@ Reference frame budgets:
 > -   If changing persistence cadence, define when pending data is
 >     flushed and how interruptions are handled. Coordinate with the
 >     timer reliability work rather than making an unsafe partial
->     change. Any material change to timer-progress persistence cadence
->     belongs in Phase 4 unless Phase 3 can prove it is a separate,
->     non-timer concern and the product owner approves it.
+>     change.
 > -   Do not claim a measured speedup without comparable profile-mode
 >     measurements.
 >
@@ -1058,20 +1344,17 @@ interaction and timer reliability are stable.
   -----------------------------------------------------------------------
   Technology              Use it for              Avoid using it for
   ----------------------- ----------------------- -----------------------
-  CustomPainter /         Suitable bounded        Complex authored
-  particle simulation     particle effects such   interactive
-                          as rain, snow, leaves,  illustrations
-                          and fireflies
+  CustomPainter /         Rain, snow, leaves,     Complex authored
+  particle simulation     fireflies               interactive
+                                                  illustrations
 
   FragmentProgram / GLSL  Procedural pixel        Every moving object by
-                          effects such as         default; effects that
-                          distortion, lighting,   do not benefit from
-                          and gradients           shader rendering
+                          effects, distortion,    default
+                          lighting, gradients     
 
-  Rive                    Authored vector scenes  Simple buttons,
-                          and state-driven        particles by default,
-                          interactive animations  or ordinary panel
-                                                  transitions
+  Rive                    Authored vector scenes  Simple buttons or
+                          and state-driven        ordinary panel
+                          interactive animations  transitions
 
   Native Flutter          UI transitions and      Replacing a dedicated
   animation APIs          simple motion           renderer when it is
@@ -1086,17 +1369,13 @@ Recommended first prototype: **gentle falling leaves** or **light
 rain**.
 
 The prototype should prove: - Rendering is isolated from interactive
-UI. - Rendering complexity is deliberately bounded and configurable;
-no universal particle-count ceiling is assumed. - Motion pauses when the
-app is backgrounded or the screen is not visible. - The user can disable
-the effect. - Intensity can be controlled. - The timer and controls
-remain responsive. - The effect does not obscure text or controls. -
-Resources are reused appropriately and released when no longer needed.
+UI. - Particle count is bounded. - Motion pauses when the app is
+backgrounded or the screen is not visible. - The user can disable the
+effect. - Intensity can be controlled. - The timer and controls remain
+responsive. - The effect does not obscure text or controls.
 
-Only after that prototype is measured on representative target devices
-should additional environments be considered. Do not assume a shader is
-faster than a painter; choose the simplest renderer that suits the visual
-requirement and validate it with profiling.
+Only after that prototype is measured should additional environments be
+considered.
 
 ## Nemotron prompt --- Phase 6A: Ambient renderer design
 
@@ -1132,17 +1411,6 @@ requirement and validate it with profiling.
 > particle allocation strategy, and error/fallback behavior where
 > relevant.
 >
-> For Flutter fragment shaders, use the documented `.frag` asset,
-> `flutter.shaders`, and `FragmentProgram.fromAsset()` workflow. Explain
-> that a CPU fallback must be implemented explicitly; it is not
-> automatic. Reuse loaded programs and avoid heavyweight per-frame
-> construction. Do not assume shaders are faster than CustomPainter.
-> Distinguish Dart/UI-thread work, raster-thread work, and GPU work.
-> Do not invent universal particle-count thresholds; propose a bounded
-> prototype and a reproducible profile-mode test on representative
-> hardware. Identify exact renderer/API limitations rather than making
-> blanket compatibility claims.
->
 > ### Constraints
 >
 > -   Do not install a particle package unless you demonstrate a clear
@@ -1176,16 +1444,8 @@ requirement and validate it with profiling.
 >
 > -   Implement only the selected effect.
 > -   Keep it optional and disabled by default.
-> -   Bound rendering complexity and make the chosen limits configurable
->     where appropriate; do not treat an arbitrary universal particle
->     count as a performance guarantee.
+> -   Bound particle count or rendering complexity.
 > -   Reuse objects and avoid unnecessary per-frame allocations.
-> -   If using a fragment shader, follow Flutter's documented
->     `FragmentProgram.fromAsset()` workflow, cache/reuse program and
->     shader resources appropriately, and do not construct heavyweight
->     resources per frame.
-> -   If a CPU fallback is needed, implement and test it explicitly; do
->     not assume Flutter supplies one automatically.
 > -   Isolate the renderer from the timer and interactive controls.
 > -   Pause rendering when not visible or when the app is backgrounded.
 > -   Respect reduced-motion behavior.
@@ -1213,12 +1473,8 @@ requirement and validate it with profiling.
 -   Navigate away from and back to the focus screen.
 -   Enable reduced motion and confirm behavior changes appropriately.
 -   Check text readability and contrast.
--   Profile on a modest Android device if possible, preferably in
-    profile mode.
--   Compare the app with the effect disabled and enabled under the same
-    repeatable conditions. Record device, OS, refresh rate, renderer,
-    test duration, and available UI/raster frame evidence. Avoid claiming
-    a universal particle limit or performance win from one device.
+-   Profile on a modest Android device if possible.
+-   Compare the app with the effect disabled and enabled.
 -   Leave a focus session running for a longer period and watch for
     heat, battery drain, or degraded responsiveness.
 
@@ -1227,13 +1483,10 @@ inputs respond to the intended application state. - Confirm animation
 stops or pauses when no longer visible. - Keep Rive content optional and
 avoid embedding essential app behavior in an animation asset.
 
-For shaders: - Confirm shader compilation/loading failures have an
-explicit fallback if the product requires one; Flutter does not create a
-CPU fallback automatically. - Test on actual target devices and
-relevant renderers. - Confirm `FragmentProgram` and shader resources are
-reused appropriately. - Avoid heavyweight per-frame allocations. - Do
-not assume shader rendering is inherently faster than CustomPainter. -
-Avoid full-screen effects unless the visual benefit justifies the cost.
+For shaders: - Confirm shader compilation/loading failures have a
+fallback. - Test on actual target devices. - Confirm shader
+instances/programs are reused appropriately. - Avoid full-screen effects
+unless the visual benefit justifies the cost.
 
 ## What to look for in Nemotron's output
 
@@ -1245,10 +1498,6 @@ Avoid full-screen effects unless the visual benefit justifies the cost.
 -   Shader caching and fallback are considered.
 -   The agent does not claim all devices support identical shader
     behavior.
--   It uses the documented Flutter shader API rather than inventing a
-    compile workflow.
--   It distinguishes UI, raster, and GPU costs and backs performance
-    claims with repeatable measurements.
 -   The result is subtle and does not undermine Tawt's focus-first
     design.
 

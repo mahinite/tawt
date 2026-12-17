@@ -43,6 +43,75 @@ future capabilities straightforward rather than expensive to retrofit.
 
 ------------------------------------------------------------------------
 
+## 1.1 Locked product behavior: Focus, tasks, and task timing
+
+The following behavior has been explicitly approved and is the product
+source of truth for implementation. Detailed acceptance tests and
+Nemotron work orders are in `phases.md`.
+
+### Navigation and task organization
+
+- Mobile Tasks and Settings are full-screen pages/routes. Back navigation
+  (visible control, Android gesture/button, accessibility) returns to
+  Focus without resetting the Pomodoro. Desktop/web may use an adapted
+  presentation.
+- The first item in the ordered Active task list is the current task;
+  list order is the single source of truth. Tapping a task row does not
+  select it. Tapping the Focus current-task display opens Tasks.
+- Tasks has Active and Completed tabs. Completed tasks remain until
+  deleted. Active tasks support inline quick-add, dedicated editing, a
+  three-dot Edit/Delete menu, distinct completion, and drag-and-drop
+  priority ordering. No up/down buttons.
+- Completing a task removes it from Active and offers temporary Undo.
+  Completed tasks can be deleted individually or through confirmed
+  Delete all.
+- Deleting the current task pauses Pomodoro and promotes the next task.
+  Undo restores the task at its exact former position and restores the
+  prior current-task state and timing data; Pomodoro remains paused.
+  Deleting a non-current task does not pause Pomodoro.
+- Deletion uses one latest-only Undo snackbar with a 5-second timeout.
+  A new deletion replaces the previous deletion's undo opportunity and
+  restarts the timeout. No visual stacking or undo history.
+- Dragging a different task to the top while focus is running interrupts
+  the old current task, preserves its timing, makes the new first task
+  current, and pauses Pomodoro. The new task starts/resumes only after
+  the user presses Play. Reordering without changing the first task does
+  not pause. This is distinct from completion/auto-advance.
+
+### Global task timing and advancement
+
+Two global settings, in order: (1) Timer or Stopwatch; (2) Auto advance
+or Manual advance. Auto advance supports Timer only; Stopwatch is
+disabled with an explanation in Auto mode. Manual advance supports both.
+
+- Task timing accrues only during active Pomodoro focus, never during
+  breaks or while paused. Main Pomodoro Play/Pause controls task timing;
+  there is no separate task pause control.
+- Auto + Timer completes and advances the task at allocation expiry
+  without pausing Pomodoro. The next task starts immediately; an empty
+  queue leaves Pomodoro running.
+- Manual + Timer stays on the task at zero, notifies the user, and
+  displays overtime (`+MM:SS`) accumulated only during active focus.
+  The user completes it manually.
+- Manual + Stopwatch accumulates focus time until manual completion.
+- Manual completion advances immediately. The next task starts only if
+  Pomodoro focus is running; otherwise it waits for the next Play.
+- Early completion records actual focused time, discarding unused
+  allocation. Allocation edits preserve elapsed focus time; remaining
+  time is recalculated and may become overtime. Estimated and actual
+  duration remain separate for future statistics.
+- Per-task remaining countdown and actual focused time survive task
+  switching, reorder interruption, and app/session restoration. Use
+  durable timestamp-based accounting, not UI tick counts or creation
+  timestamps. Completion/advancement must be idempotent.
+
+Unresolved details (completion-Undo timeout/snackbar interaction, exact
+notification/sound copy, duration bounds/zero-duration policy, additional
+task properties, and some paused/break deletion/reorder edge cases) are
+intentionally left open. Do not silently invent them; see `phases.md`.
+
+------------------------------------------------------------------------
+
 ## 2. Current baseline
 
 The existing project is a Flutter/Dart application with an established
@@ -161,65 +230,30 @@ patterns. - Reduced-motion behavior. - Interaction feedback conventions.
 The shared system should make common behavior consistent without
 preventing a component from using a justified custom animation.
 
-### 3.3 Package strategy
+### 3.3 Approved package and technology decisions
 
-The package list is a set of candidates, not an instruction to install
-everything.
+Phase 0B is closed. These are decisions, not a fresh evaluation list.
+Do not reopen them without new evidence or an explicit product-owner
+request.
 
-  ------------------------------------------------------------------------
-  Technology               Intended role           Current direction
-  ------------------------ ----------------------- -----------------------
-  Flutter native animation Everyday UI motion and  Foundation; no package
-  APIs                     custom animation        required
+| Technology | Approved direction |
+| --- | --- |
+| Native Flutter animation APIs | Use for ordinary UI motion: `AnimationController`, `Tween`, curves, `AnimatedBuilder`, implicit animations, tickers, and simulations. |
+| `animations` | Deferred; reconsider only if a real navigation transition requires it. |
+| `flutter_animate` / `flutter_animate_plus` | Deferred; do not add during Phases 0–4. |
+| Rive | Conditional future option for authored, state-driven vector scenes; not ordinary controls. |
+| `CustomPainter` + ticker | Native foundation for appropriate particle/custom 2D effects. |
+| `FragmentProgram` / GLSL | Native Flutter shader workflow for procedural/pixel effects. Declare `.frag` assets under `flutter.shaders` and load with `FragmentProgram.fromAsset()`. |
+| Shader fallback | A CPU/`CustomPainter` fallback must be explicitly implemented when needed; it is not automatic. Profile rather than assuming shaders are faster. |
+| `flutter_svg` | Deferred until SVG assets are actually required by the asset pipeline. |
+| `wakelock_plus` | Deferred until keep-awake is an approved requirement and actual SDK, minSdk, and Android build compatibility are verified. |
+| `dynamic_color` | Rejected; it conflicts with the intentionally monochrome visual direction. |
+| `flutter_hooks` | Not needed; Riverpod 3 does not require it. |
+| Universal environment renderer / Flame / particle framework | Not approved. Keep renderers independent; share only proven common preferences, lifecycle, and reduced-motion behavior. |
 
-  `animations`             Reusable material       Evaluate and adopt only
-                           transition patterns     if it solves real
-                                                   navigation/transition
-                                                   needs
-
-  `flutter_animate` /      Declarative effect      Compare maintenance,
-  `flutter_animate_plus`   composition             compatibility, and
-                                                   actual value before
-                                                   choosing one or neither
-
-  Rive                     Authored interactive    Planned optional
-                           vector animations and   capability; use for
-                           state-machine-driven    authored assets, not
-                           visuals                 ordinary controls
-
-  `CustomPainter`          Particle systems and    Native Flutter
-                           custom 2D visuals       foundation
-
-  `FragmentProgram` / GLSL GPU fragment effects    Native Flutter
-                           and procedural visuals  foundation; introduce
-                                                   incrementally
-
-  `flutter_svg`            SVG asset rendering     Adopt if SVG assets are
-                                                   part of the asset
-                                                   pipeline
-
-  `wakelock_plus`          Optional                Evaluate when
-                           keep-screen-awake       focus-session behavior
-                           capability              is designed
-
-  `dynamic_color`          Android dynamic color   Optional; only if it
-                           integration             fits Tawt's visual
-                                                   system
-
-  `flutter_hooks`          Widget lifecycle        Not currently needed;
-                           convenience             Riverpod does not
-                                                   require it
-  ------------------------------------------------------------------------
-
-**Rules for package adoption:** 1. Check the package's current
-maintenance, license, platform support, SDK constraints, and transitive
-dependencies. 2. Compare it against Flutter SDK capabilities first. 3.
-Add one package at a time. 4. Explain the feature and measurable or
-maintainability benefit it provides. 5. Avoid overlapping packages that
-solve the same problem. 6. Do not make core architecture depend on a
-package that is only needed for one optional visual effect. 7. Record
-why a dependency was added so future maintainers understand the
-decision.
+No new dependencies in Phases 0–4. Any later exception requires an
+explicit proposal with maintenance, license, platform, SDK, transitive
+dependency, and measurable-benefit analysis before installation.
 
 ### 3.4 Ambient Environment system
 
@@ -276,55 +310,64 @@ plan.
 
 The detailed execution prompts, user testing instructions, and review
 criteria live in [`phases.md`](phases.md). The sequence below is the
-high-level plan.
+high-level plan. Phases 1B and 1C were added after the initial baseline
+plan to capture the approved task workflow and timing model; they must
+precede shared foundations and performance cleanup because those later
+phases should optimize a settled interaction model.
 
   -----------------------------------------------------------------------
   Phase                   Name                    Main outcome
   ----------------------- ----------------------- -----------------------
-  0                       Baseline audit and      Verified understanding
-                          decisions               of the current code,
-                                                  known defects, and
-                                                  package compatibility
+  0                       Baseline audit and      Verified codebase
+                          decisions               understanding and
+                                                  approved technology
+                                                  decisions (closed)
 
   1                       UI correctness and      Correct system bars,
-                          responsive composition  clean landscape
-                                                  surfaces, unambiguous
-                                                  controls, proper
-                                                  two-zone landscape
-                                                  layout
+                          responsive composition  edge-to-edge behavior,
+                                                  and initial two-zone
+                                                  landscape foundation
 
-  2                       Shared UI foundations   Agreed dependency set,
-                                                  responsive conventions,
-                                                  motion tokens, asset
-                                                  and rendering
+  1B                      Focus and task UX       Deliberate landscape
+                                                  Focus design, stable
+                                                  keyboard behavior,
+                                                  full-screen navigation,
+                                                  task list/editor, queue,
+                                                  completion and deletion
+                                                  Undo
+
+  1C                      Task timing and        Global Timer/Stopwatch
+                          accounting              and Auto/Manual rules,
+                                                  accurate task focus
+                                                  accounting and durable
+                                                  restoration
+
+  2                       Shared UI foundations  Motion/reduced-motion
+                                                  conventions, responsive
+                                                  tokens, and rendering
                                                   boundaries
 
-  3                       Interaction             Immediate input
-                          responsiveness and      feedback, reduced
-                          performance             unnecessary work,
-                                                  measured performance
-                                                  baseline
+  3                       Interaction             Measured input and UI
+                          responsiveness          performance; narrowed
+                                                  rebuilds and safe
+                                                  persistence cadence
 
-  4                       Timer and persistence   Robust restoration,
-                          reliability             idempotent completion,
-                                                  sensible persistence
-                                                  cadence, lifecycle
-                                                  correctness
+  4                       Timer and persistence   Pomodoro lifecycle,
+                          reliability             cold restore, and
+                                                  idempotent completion
 
   5                       Native Android          Reliable permissions,
-                          experience              notifications,
-                                                  lifecycle behavior, and
-                                                  optional native
+                          experience              notifications, lifecycle
+                                                  and approved native
                                                   capabilities
 
-  6                       Tawt Atmospheres and    Optional, efficient
-                          advanced visuals        particle, shader, and
-                                                  Rive-based environments
+  6                       Tawt Atmospheres        Optional, bounded
+                                                  particles, shaders, and
+                                                  conditional Rive visuals
 
   7                       Final polish and        Accessibility, visual
                           release readiness       consistency, regression
-                                                  coverage, performance
-                                                  and platform
+                                                  coverage and platform
                                                   verification
   -----------------------------------------------------------------------
 

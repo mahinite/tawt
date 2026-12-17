@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/tokens.dart';
+import 'task_edit_page.dart';
 import 'task_item.dart';
 import 'tasks_notifier.dart';
 
@@ -150,75 +151,64 @@ class _TaskPanelState extends ConsumerState<TaskPanel> {
                         ],
                       ),
                     )
-                  : ListView(
-                      shrinkWrap: true,
-                      padding: const EdgeInsets.all(16),
-                      children: [
-                        for (var i = 0; i < pending.length; i++) ...[
-                          TaskItem(
-                            key: ValueKey(pending[i].id),
-                            task: pending[i],
-                            isActive: pending[i].id == tasksState.activeTaskId,
-                            onSelect: () {
-                              notifier.setActiveTask(pending[i].id);
-                              Navigator.of(context).pop();
-                            },
-                            onComplete: () =>
-                                notifier.completeTask(pending[i].id),
-                            onDelete: () => notifier.deleteTask(pending[i].id),
-                            onMoveUp: () => notifier.moveTaskPriority(
-                              pending[i].id,
-                              moveUp: true,
-                            ),
-                            onMoveDown: () => notifier.moveTaskPriority(
-                              pending[i].id,
-                              moveUp: false,
-                            ),
-                          ),
-                          if (i < pending.length - 1) const SizedBox(height: 8),
-                        ],
-                        if (completed.isNotEmpty) ...[
-                          if (pending.isNotEmpty) const SizedBox(height: 16),
-                          Divider(
-                            height: 1,
-                            thickness: 1,
-                            color: colors.borderSubtle,
-                          ),
-                          const SizedBox(height: 14),
-                          Text(
-                            'Completed',
-                            style: TextStyle(
-                              fontFamily: 'Geist',
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: colors.textFaint,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          for (var i = 0; i < completed.length; i++) ...[
-                            TaskItem(
-                              key: ValueKey(completed[i].id),
-                              task: completed[i],
-                              isActive: false,
-                              onSelect: () {},
-                              onComplete: () {},
-                              onDelete: () =>
-                                  notifier.deleteTask(completed[i].id),
-                              onMoveUp: () => notifier.moveTaskPriority(
-                                completed[i].id,
-                                moveUp: true,
+                      : ListView(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.all(16),
+                          children: [
+                            for (var i = 0; i < pending.length; i++) ...[
+                              TaskItem(
+                                key: ValueKey(pending[i].id),
+                                task: pending[i],
+                                isActive: pending[i].id == tasksState.activeTask?.id,
+                                onEdit: () {
+                                  Navigator.of(context).pop();
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) =>
+                                          TaskEditPage(task: pending[i]),
+                                    ),
+                                  );
+                                },
+                                onComplete: () =>
+                                    notifier.completeTask(pending[i].id),
+                                onDelete: () => notifier.deleteTask(pending[i].id),
                               ),
-                              onMoveDown: () => notifier.moveTaskPriority(
-                                completed[i].id,
-                                moveUp: false,
+                              if (i < pending.length - 1) const SizedBox(height: 8),
+                            ],
+                            if (completed.isNotEmpty) ...[
+                              if (pending.isNotEmpty) const SizedBox(height: 16),
+                              Divider(
+                                height: 1,
+                                thickness: 1,
+                                color: colors.borderSubtle,
                               ),
-                            ),
-                            if (i < completed.length - 1)
-                              const SizedBox(height: 8),
+                              const SizedBox(height: 14),
+                              Text(
+                                'Completed',
+                                style: TextStyle(
+                                  fontFamily: 'Geist',
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: colors.textFaint,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              for (var i = 0; i < completed.length; i++) ...[
+                                TaskItem(
+                                  key: ValueKey(completed[i].id),
+                                  task: completed[i],
+                                  isActive: false,
+                                  onEdit: () {},
+                                  onComplete: () {},
+                                  onDelete: () =>
+                                      notifier.deleteTask(completed[i].id),
+                                ),
+                                if (i < completed.length - 1)
+                                  const SizedBox(height: 8),
+                              ],
+                            ],
                           ],
-                        ],
-                      ],
-                    ),
+                        ),
             ),
 
             Divider(height: 1, thickness: 1, color: colors.borderSubtle),

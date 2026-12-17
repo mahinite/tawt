@@ -4,8 +4,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/constants/app_constants.dart';
 import '../../core/theme/tokens.dart';
+import '../settings/presentation/settings_page.dart';
 import '../settings/presentation/settings_panel.dart';
 import '../tasks/presentation/active_task_line.dart';
+import '../tasks/presentation/tasks_page.dart';
 import '../tasks/presentation/task_panel.dart';
 import '../timer/presentation/cycle_line.dart';
 import '../timer/presentation/mode_selector.dart';
@@ -18,19 +20,31 @@ class FocusScreen extends ConsumerWidget {
   const FocusScreen({super.key});
 
   void _openTasks(BuildContext context, LayoutMode layoutMode) {
-    showTawtPanel(
-      context: context,
-      layoutMode: layoutMode,
-      builder: (_) => const TaskPanel(),
-    );
+    if (layoutMode == LayoutMode.compact) {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const TasksPage()),
+      );
+    } else {
+      showTawtPanel(
+        context: context,
+        layoutMode: layoutMode,
+        builder: (_) => const TaskPanel(),
+      );
+    }
   }
 
   void _openSettings(BuildContext context, LayoutMode layoutMode) {
-    showTawtPanel(
-      context: context,
-      layoutMode: layoutMode,
-      builder: (_) => const SettingsPanel(),
-    );
+    if (layoutMode == LayoutMode.compact) {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const SettingsPage()),
+      );
+    } else {
+      showTawtPanel(
+        context: context,
+        layoutMode: layoutMode,
+        builder: (_) => const SettingsPanel(),
+      );
+    }
   }
 
   @override

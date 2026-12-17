@@ -90,6 +90,12 @@ class TimerNotifier extends Notifier<TimerState> {
 
   void reconcileWithClock() => _engine.reconcileWithClock();
 
+  void pauseForTaskInterruption() {
+    if (state.running && state.mode == TimerMode.pomodoro) {
+      _engine.pause();
+    }
+  }
+
   void _onEngineStateChanged(TimerState nextState) {
     final justStarted = nextState.running && !state.running;
     final shouldPersist = nextState.mode != state.mode ||

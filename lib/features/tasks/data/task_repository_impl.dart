@@ -14,7 +14,7 @@ class SharedPrefsTaskRepository implements TaskRepository {
   TasksSnapshot load() {
     final raw = _prefs.getString(storageKey);
     if (raw == null || raw.isEmpty) {
-      return const TasksSnapshot(tasks: [], activeTaskId: null);
+      return const TasksSnapshot(tasks: []);
     }
     try {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
@@ -23,18 +23,16 @@ class SharedPrefsTaskRepository implements TaskRepository {
           .whereType<Map<String, dynamic>>()
           .map(Task.fromJson)
           .toList(growable: false);
-      final activeTaskId = decoded['activeTaskId'] as String?;
-      return TasksSnapshot(tasks: tasks, activeTaskId: activeTaskId);
+      return TasksSnapshot(tasks: tasks);
     } catch (_) {
-      return const TasksSnapshot(tasks: [], activeTaskId: null);
+      return const TasksSnapshot(tasks: []);
     }
   }
 
   @override
-  Future<void> save(List<Task> tasks, String? activeTaskId) async {
+  Future<void> save(List<Task> tasks) async {
     final payload = {
       'tasks': tasks.map((t) => t.toJson()).toList(growable: false),
-      'activeTaskId': activeTaskId,
     };
     await _prefs.setString(storageKey, jsonEncode(payload));
   }

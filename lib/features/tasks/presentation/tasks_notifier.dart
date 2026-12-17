@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -6,20 +7,18 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../shared/providers/app_providers.dart';
-import '../../settings/presentation/settings_notifier.dart';
+import '../../timer/presentation/timer_notifier.dart';
 import '../domain/task.dart';
 
 @immutable
 class TasksState {
   const TasksState({
     required this.tasks,
-    required this.activeTaskId,
     this.draftTitle = '',
     this.draftMinutes = '${AppConstants.defaultTaskMinutes}',
   });
 
   final List<Task> tasks;
-  final String? activeTaskId;
   final String draftTitle;
   final String draftMinutes;
 
@@ -35,27 +34,30 @@ class TasksState {
   List<Task> get completedTasks =>
       sortedTasks.where((t) => t.status == TaskStatus.completed).toList();
 
-  Task? get activeTask {
-    if (activeTaskId == null) return null;
-    for (final t in tasks) {
-      if (t.id == activeTaskId && t.status == TaskStatus.active) return t;
-    }
-    return null;
-  }
+  Task? get activeTask => pendingTasks.isEmpty ? null : pendingTasks.first;
 
   TasksState copyWith({
     List<Task>? tasks,
-    String? Function()? activeTaskId,
     String? draftTitle,
     String? draftMinutes,
   }) {
     return TasksState(
       tasks: tasks ?? this.tasks,
-      activeTaskId: activeTaskId != null ? activeTaskId() : this.activeTaskId,
       draftTitle: draftTitle ?? this.draftTitle,
       draftMinutes: draftMinutes ?? this.draftMinutes,
     );
   }
+}
+
+@immutable
+class _DeletedTaskRecord {
+  const _DeletedTaskRecord({
+    required this.task,
+    required this.originalIndex,
+  });
+
+  final Task task;
+  final int originalIndex;
 }
 
 final tasksProvider =
@@ -64,12 +66,16 @@ final tasksProvider =
 class TasksNotifier extends Notifier<TasksState> {
   static const _uuid = Uuid();
 
+  _DeletedTaskRecord? _lastDeletedTask;
+  Timer? _undoTimer;
+
+  bool get hasUndoRecord => _lastDeletedTask != null;
+
   @override
   TasksState build() {
     final snapshot = ref.read(taskRepositoryProvider).load();
     return TasksState(
       tasks: snapshot.tasks,
-      activeTaskId: snapshot.activeTaskId,
     );
   }
 
@@ -93,7 +99,10 @@ class TasksNotifier extends Notifier<TasksState> {
     final newTask = Task(
       id: _uuid.v4(),
       title: trimmed,
-      targetMinutes: targetMinutes.clamp(1, 1440),
+      targetMinutes: targetMinutes.clamp(
+        AppConstants.minDurationMinutes,
+        AppConstants.maxDurationMinutes,
+      ),
       completedSeconds: 0,
       status: TaskStatus.active,
       priority: nextPriority,
@@ -102,26 +111,17 @@ class TasksNotifier extends Notifier<TasksState> {
     );
 
     final updatedTasks = [...state.tasks, newTask];
-    // Convenience: if no active task is set yet, auto-select the newly added one
-    final nextActiveId = state.activeTaskId ?? newTask.id;
 
     state = state.copyWith(
       tasks: updatedTasks,
-      activeTaskId: () => nextActiveId,
       draftTitle: '',
       draftMinutes: '${AppConstants.defaultTaskMinutes}',
     );
     _persist();
   }
 
-  void setActiveTask(String? id) {
-    if (state.activeTaskId == id) return;
-    state = state.copyWith(activeTaskId: () => id);
-    _persist();
-  }
-
   void completeTask(String id) {
-    final wasActive = state.activeTaskId == id;
+    final wasActive = state.activeTask?.id == id;
     final nowMs = ref.read(clockProvider).nowMs();
     final updated = state.tasks.map((t) {
       if (t.id != id) return t;
@@ -132,13 +132,9 @@ class TasksNotifier extends Notifier<TasksState> {
       );
     }).toList(growable: false);
 
-    state = state.copyWith(
-      tasks: updated,
-      activeTaskId: () => wasActive ? null : state.activeTaskId,
-    );
+    state = state.copyWith(tasks: updated);
 
-    final autoAdvance = ref.read(settingsProvider).autoAdvanceTask;
-    if (wasActive && autoAdvance) {
+    if (wasActive) {
       advanceTask();
     } else {
       _persist();
@@ -146,19 +142,129 @@ class TasksNotifier extends Notifier<TasksState> {
   }
 
   void deleteTask(String id) {
+    final taskIndex = state.tasks.indexWhere((t) => t.id == id);
+    if (taskIndex == -1) return;
+
+    final deletedTask = state.tasks[taskIndex];
+    _lastDeletedTask = _DeletedTaskRecord(
+      task: deletedTask,
+      originalIndex: taskIndex,
+    );
+
+    final wasCurrentTask = state.activeTask?.id == id;
+
     final updated =
         state.tasks.where((t) => t.id != id).toList(growable: false);
-    state = state.copyWith(
-      tasks: updated,
-      activeTaskId: () => state.activeTaskId == id ? null : state.activeTaskId,
-    );
+
+    state = state.copyWith(tasks: updated);
     _persist();
+    _startUndoTimer();
+
+    if (wasCurrentTask) {
+      advanceTask();
+      ref.read(timerProvider.notifier).pauseForTaskInterruption();
+    }
+  }
+
+  void undoDeletion() {
+    if (_lastDeletedTask == null) return;
+
+    final record = _lastDeletedTask!;
+    final updatedTasks = [...state.tasks];
+    final insertIndex = record.originalIndex.clamp(0, updatedTasks.length);
+    updatedTasks.insert(insertIndex, record.task);
+
+    state = state.copyWith(tasks: updatedTasks);
+    _persist();
+
+    _lastDeletedTask = null;
+  }
+
+  void clearUndoRecord() {
+    _lastDeletedTask = null;
+    _undoTimer?.cancel();
+    _undoTimer = null;
+  }
+
+  void _startUndoTimer() {
+    _undoTimer?.cancel();
+    _undoTimer = Timer(const Duration(seconds: 5), () {
+      if (_lastDeletedTask != null) {
+        _lastDeletedTask = null;
+        _undoTimer = null;
+      }
+    });
   }
 
   void advanceTask() {
-    final pending = state.pendingTasks;
-    final nextId = pending.isEmpty ? null : pending.first.id;
-    state = state.copyWith(activeTaskId: () => nextId);
+    _persist();
+  }
+
+  void editTask(String id, String title, int targetMinutes) {
+    final trimmed = title.trim();
+    if (trimmed.isEmpty || targetMinutes <= 0) return;
+
+    final nowMs = ref.read(clockProvider).nowMs();
+    final updated = state.tasks.map((t) {
+      if (t.id != id) return t;
+      return t.copyWith(
+        title: trimmed,
+        targetMinutes: targetMinutes.clamp(
+          AppConstants.minDurationMinutes,
+          AppConstants.maxDurationMinutes,
+        ),
+        updatedAtMs: () => nowMs,
+      );
+    }).toList(growable: false);
+
+    state = state.copyWith(tasks: updated);
+    _persist();
+  }
+
+  void reorderTasks(int oldIndex, int newIndex) {
+    if (oldIndex == newIndex) return;
+
+    final pendingBefore = state.pendingTasks;
+    final firstActiveIdBefore = pendingBefore.isEmpty
+        ? null
+        : pendingBefore.first.id;
+
+    if (oldIndex < 0 || oldIndex >= pendingBefore.length) return;
+    if (newIndex < 0 || newIndex > pendingBefore.length) return;
+
+    final item = pendingBefore[oldIndex];
+    final updatedPending = [...pendingBefore];
+    updatedPending.removeAt(oldIndex);
+    updatedPending.insert(newIndex, item);
+
+    final nowMs = ref.read(clockProvider).nowMs();
+    final updatedTasks = state.tasks.map((t) {
+      final newIdx = updatedPending.indexWhere((p) => p.id == t.id);
+      if (newIdx == -1) return t;
+      return t.copyWith(priority: newIdx, updatedAtMs: () => nowMs);
+    }).toList(growable: false);
+
+    state = state.copyWith(tasks: updatedTasks);
+    _persist();
+
+    final pendingAfter = state.pendingTasks;
+    final firstActiveIdAfter = pendingAfter.isEmpty
+        ? null
+        : pendingAfter.first.id;
+
+    if (firstActiveIdBefore != firstActiveIdAfter &&
+        ref.read(timerProvider).running &&
+        ref.read(timerProvider).mode.name == 'pomodoro') {
+      ref.read(timerProvider.notifier).pauseForTaskInterruption();
+    }
+  }
+
+  void deleteAllCompleted() {
+    final updated = state.tasks
+        .where((t) => t.status == TaskStatus.active)
+        .toList(growable: false);
+
+    state = state.copyWith(tasks: updated);
     _persist();
   }
 
@@ -221,6 +327,6 @@ class TasksNotifier extends Notifier<TasksState> {
   }
 
   void _persist() {
-    ref.read(taskRepositoryProvider).save(state.tasks, state.activeTaskId);
+    ref.read(taskRepositoryProvider).save(state.tasks);
   }
 }

@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tawt/app.dart';
 import 'package:tawt/core/theme/tawt_theme.dart';
 import 'package:tawt/features/settings/presentation/settings_notifier.dart';
+import 'package:tawt/features/tasks/presentation/tasks_notifier.dart';
 import 'package:tawt/features/timer/presentation/timer_notifier.dart';
 import 'package:tawt/shared/providers/app_providers.dart';
 import 'package:tawt/shared/services/notification_service.dart';
@@ -76,8 +77,50 @@ void main() {
     expect(find.text('25:00'), findsOneWidget);
   });
 
-  testWidgets('task panel creates, selects, and completes a task', (tester) async {
-    await _pumpTawtApp(tester);
+  testWidgets('tasks page creates and completes a task on mobile', (tester) async {
+    final container = await _pumpTawtApp(tester);
+
+    await tester.tap(find.byTooltip('Tasks'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Tasks'), findsOneWidget);
+    expect(find.text('No active tasks. Create one to get started.'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'What to focus on?'),
+      'Write chapter 3',
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byTooltip('Add task'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Write chapter 3'), findsWidgets);
+
+    // Verify task appears in Active tab
+    expect(find.text('Active'), findsOneWidget);
+
+    // Check that the task was added to the provider state
+    final tasksState = container.read(tasksProvider);
+    expect(tasksState.tasks.length, 1);
+    expect(tasksState.activeTask?.title, 'Write chapter 3');
+
+    // Navigate back using AppBar back button and verify inline active task line shows it
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.textContaining('Write chapter 3'), findsOneWidget);
+
+    // Mark done from inline check button
+    await tester.tap(find.byTooltip('Mark Done'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('none'), findsOneWidget);
+  });
+
+  testWidgets('task panel creates and completes a task on desktop', (tester) async {
+    await _pumpTawtApp(tester, size: const Size(1440, 900));
 
     await tester.tap(find.byTooltip('Tasks'));
     await tester.pumpAndSettle();
