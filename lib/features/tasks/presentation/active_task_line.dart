@@ -75,7 +75,7 @@ class ActiveTaskLine extends ConsumerWidget {
                                 TextSpan(
                                   children: [
                                     TextSpan(
-                                      text: isLandscape ? '' : 'current task: ',
+                                      text: 'current task: ',
                                       style: TextStyle(
                                         fontFamily: 'Geist',
                                         fontSize: isLandscape ? 13 : 14,

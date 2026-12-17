@@ -33,10 +33,7 @@ class ModeSelector extends ConsumerWidget {
       return _CompactModeSelector(
         activeMode: activeMode,
         fontSize: fontSize,
-        hPad: hPad,
-        vPad: vPad,
         colors: colors,
-        maxWidth: constraints.maxWidth,
       );
     }
 
@@ -64,18 +61,12 @@ class _CompactModeSelector extends ConsumerWidget {
   const _CompactModeSelector({
     required this.activeMode,
     required this.fontSize,
-    required this.hPad,
-    required this.vPad,
     required this.colors,
-    required this.maxWidth,
   });
 
   final TimerMode activeMode;
   final double fontSize;
-  final double hPad;
-  final double vPad;
   final TawtColors colors;
-  final double maxWidth;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -102,37 +93,28 @@ class _CompactModeSelector extends ConsumerWidget {
         shape: StadiumBorder(
           side: BorderSide(color: colors.pillInactiveBorder, width: 1),
         ),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            minHeight: 40,
-            maxWidth: maxWidth * 0.6,
-          ),
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: hPad,
-              vertical: vPad,
-            ),
-            child: Center(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    activeMode.label,
-                    style: TextStyle(
-                      fontFamily: 'Geist',
-                      fontSize: fontSize,
-                      fontWeight: FontWeight.w500,
-                      color: colors.pillActiveText,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: 18,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Center(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  activeMode.label,
+                  style: TextStyle(
+                    fontFamily: 'Geist',
+                    fontSize: fontSize,
+                    fontWeight: FontWeight.w500,
                     color: colors.pillActiveText,
                   ),
-                ],
-              ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 16,
+                  color: colors.pillActiveText,
+                ),
+              ],
             ),
           ),
         ),

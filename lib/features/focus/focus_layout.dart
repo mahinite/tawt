@@ -47,7 +47,6 @@ class FocusLayout extends StatelessWidget {
 
         if (_useExpandedLayout) {
           final content = _buildExpandedLayout(context, constraints, topPad, isLandscape);
-          // Use a non-scrolling layout for normal viewports; scroll only when content exceeds viewport
           return ConstrainedBox(
             constraints: BoxConstraints(maxHeight: constraints.maxHeight),
             child: ColoredBox(color: colors.background, child: content),
@@ -109,55 +108,70 @@ class FocusLayout extends StatelessWidget {
     // Determine if we have enough width for vertical control rail
     final hasVerticalRail = contentWidth > 720;
 
-    // Calculate the actual content area height (viewport minus topPad and mode selector)
-    final modeSelectorHeight = 56.0; // approximate
-    final contentAreaHeight = availableHeight - topPad - modeSelectorHeight - 24;
-
-    return Center(
-      child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: maxContentWidth + horizontalPadding * 2,
-            maxHeight: availableHeight,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(height: topPad),
-              // Compact mode selector at top
-              Center(
-                child: ModeSelector(
-                  constraints: BoxConstraints(maxWidth: contentWidth),
-                  isLandscape: isLandscape,
-                ),
+    // Use a Stack so the vertical control rail can be centered against the full viewport
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Background
+        ColoredBox(color: colors.background),
+        // Main content column (header + hero area)
+        Center(
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: maxContentWidth + horizontalPadding * 2,
+                maxHeight: availableHeight,
               ),
-              const SizedBox(height: 16),
-              // Main content area - use finite height for proper centering
-              SizedBox(
-                height: contentAreaHeight,
-                child: LayoutBuilder(
-                  builder: (context, contentConstraints) {
-                    if (hasVerticalRail) {
-                      return _buildHeroWithVerticalRail(
-                        contentConstraints,
-                        colors,
-                        isLandscape,
-                      );
-                    } else {
-                      return _buildHeroWithHorizontalControls(
-                        contentConstraints,
-                        colors,
-                        isLandscape,
-                      );
-                    }
-                  },
-                ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(height: topPad),
+                  // Compact mode selector at top
+                  Center(
+                    child: ModeSelector(
+                      constraints: BoxConstraints(maxWidth: contentWidth),
+                      isLandscape: isLandscape,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  // Main hero area - takes remaining space, centered vertically
+                  Flexible(
+                    child: LayoutBuilder(
+                      builder: (context, contentConstraints) {
+                        if (hasVerticalRail) {
+                          return _buildHeroWithVerticalRail(
+                            contentConstraints,
+                            colors,
+                            isLandscape,
+                          );
+                        } else {
+                          return _buildHeroWithHorizontalControls(
+                            contentConstraints,
+                            colors,
+                            isLandscape,
+                          );
+                        }
+                      },
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
-      ),
+        // Vertical control rail - centered against FULL viewport height, independent of header
+        if (hasVerticalRail)
+          Positioned.fill(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Padding(
+                padding: EdgeInsets.only(right: horizontalPadding + 4),
+                child: VerticalTimerControls(viewportSize: viewportSize),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -183,13 +197,8 @@ class FocusLayout extends StatelessWidget {
             ),
           ),
         ),
-        // Vertical control rail on the right - centered in the full available height
-        SizedBox(
-          width: controlWidth,
-          child: Center(
-            child: VerticalTimerControls(viewportSize: viewportSize),
-          ),
-        ),
+        // Space for the control rail (handled by Stack overlay)
+        SizedBox(width: controlWidth),
       ],
     );
   }
