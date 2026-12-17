@@ -6,34 +6,47 @@ import '../../../core/utils/time_format.dart';
 import 'timer_notifier.dart';
 
 class TimerDisplay extends ConsumerWidget {
-  const TimerDisplay({super.key, required this.viewportSize});
+  const TimerDisplay({
+    super.key,
+    required this.constraints,
+    this.isLandscape = false,
+  });
 
-  final Size viewportSize;
+  final BoxConstraints constraints;
+  final bool isLandscape;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final remainingSeconds =
         ref.watch(timerProvider.select((s) => s.remainingSeconds));
     final colors = context.tawtColors;
-    final fontSize = TawtFluid.timerFontSize(viewportSize);
+
+    final fontSize = isLandscape
+        ? TawtFluid.timerFontSizeLandscape(constraints.maxWidth)
+        : TawtFluid.timerFontSize(
+            Size(constraints.maxWidth, constraints.maxHeight),
+          );
 
     return Semantics(
       liveRegion: true,
       label: 'Remaining time ${formatMmSs(remainingSeconds)}',
-      child: FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Text(
-          formatMmSs(remainingSeconds),
-          maxLines: 1,
-          style: TextStyle(
-            fontFamily: 'Sora',
-            fontSize: fontSize,
-            fontWeight: FontWeight.w600,
-            fontVariations: const [FontVariation('wght', 600)],
-            fontFeatures: const [FontFeature.tabularFigures()],
-            height: 1.0,
-            letterSpacing: -2.0,
-            color: colors.textPrimary,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: constraints.maxWidth),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            formatMmSs(remainingSeconds),
+            maxLines: 1,
+            style: TextStyle(
+              fontFamily: 'Sora',
+              fontSize: fontSize,
+              fontWeight: FontWeight.w600,
+              fontVariations: const [FontVariation('wght', 600)],
+              fontFeatures: const [FontFeature.tabularFigures()],
+              height: 1.0,
+              letterSpacing: -2.0,
+              color: colors.textPrimary,
+            ),
           ),
         ),
       ),

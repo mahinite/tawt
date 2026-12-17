@@ -6,17 +6,39 @@ import '../domain/timer_mode.dart';
 import 'timer_notifier.dart';
 
 class ModeSelector extends ConsumerWidget {
-  const ModeSelector({super.key, required this.viewportSize});
+  const ModeSelector({
+    super.key,
+    required this.constraints,
+    this.isLandscape = false,
+  });
 
-  final Size viewportSize;
+  final BoxConstraints constraints;
+  final bool isLandscape;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final activeMode = ref.watch(timerProvider.select((s) => s.mode));
     final colors = context.tawtColors;
-    final fontSize = TawtFluid.pillFontSize(viewportSize);
-    final hPad = TawtFluid.pillHorizontalPadding(viewportSize);
-    final vPad = TawtFluid.pillVerticalPadding(viewportSize);
+    final fontSize = TawtFluid.pillFontSize(
+      Size(constraints.maxWidth, constraints.maxHeight),
+    );
+    final hPad = TawtFluid.pillHorizontalPadding(
+      Size(constraints.maxWidth, constraints.maxHeight),
+    );
+    final vPad = TawtFluid.pillVerticalPadding(
+      Size(constraints.maxWidth, constraints.maxHeight),
+    );
+
+    if (isLandscape) {
+      return _CompactModeSelector(
+        activeMode: activeMode,
+        fontSize: fontSize,
+        hPad: hPad,
+        vPad: vPad,
+        colors: colors,
+        maxWidth: constraints.maxWidth,
+      );
+    }
 
     return Wrap(
       alignment: WrapAlignment.center,
@@ -34,6 +56,91 @@ class ModeSelector extends ConsumerWidget {
             onTap: () => ref.read(timerProvider.notifier).switchMode(mode),
           ),
       ],
+    );
+  }
+}
+
+class _CompactModeSelector extends ConsumerWidget {
+  const _CompactModeSelector({
+    required this.activeMode,
+    required this.fontSize,
+    required this.hPad,
+    required this.vPad,
+    required this.colors,
+    required this.maxWidth,
+  });
+
+  final TimerMode activeMode;
+  final double fontSize;
+  final double hPad;
+  final double vPad;
+  final TawtColors colors;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return PopupMenuButton<TimerMode>(
+      initialValue: activeMode,
+      tooltip: 'Timer mode',
+      onSelected: (mode) => ref.read(timerProvider.notifier).switchMode(mode),
+      itemBuilder: (context) => TimerMode.values.map((mode) {
+        return PopupMenuItem<TimerMode>(
+          value: mode,
+          child: Text(
+            mode.label,
+            style: TextStyle(
+              fontFamily: 'Geist',
+              fontSize: fontSize,
+              fontWeight: FontWeight.w500,
+              color: colors.textPrimary,
+            ),
+          ),
+        );
+      }).toList(),
+      child: Material(
+        color: colors.pillActiveBackground,
+        shape: StadiumBorder(
+          side: BorderSide(color: colors.pillInactiveBorder, width: 1),
+        ),
+        child: InkWell(
+          customBorder: const StadiumBorder(),
+          onTap: () {},
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: 40,
+              maxWidth: maxWidth * 0.6,
+            ),
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: hPad,
+                vertical: vPad,
+              ),
+              child: Center(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      activeMode.label,
+                      style: TextStyle(
+                        fontFamily: 'Geist',
+                        fontSize: fontSize,
+                        fontWeight: FontWeight.w500,
+                        color: colors.pillActiveText,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 18,
+                      color: colors.pillActiveText,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

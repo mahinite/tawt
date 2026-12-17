@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/tokens.dart';
 import '../timer/presentation/timer_controls.dart';
+import '../timer/presentation/mode_selector.dart';
+import '../timer/presentation/timer_display.dart';
+import '../timer/presentation/cycle_line.dart';
 
 /// Slotted responsive layout for the Focus screen.
 /// Uses constraint-based sizing and proportional spacers so it adapts cleanly
@@ -34,6 +37,7 @@ class FocusLayout extends StatelessWidget {
     final colors = context.tawtColors;
     final topPad = TawtFluid.regionTop(viewportSize);
     final isShort = viewportSize.height < 600;
+    final isLandscape = viewportSize.width > viewportSize.height;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -42,7 +46,7 @@ class FocusLayout extends StatelessWidget {
             : const ClampingScrollPhysics();
 
         if (_useExpandedLayout) {
-          final content = _buildExpandedLayout(context, constraints, topPad);
+          final content = _buildExpandedLayout(context, constraints, topPad, isLandscape);
           return SingleChildScrollView(
             physics: scrollPhysics,
             child: ConstrainedBox(
@@ -96,6 +100,7 @@ class FocusLayout extends StatelessWidget {
     BuildContext context,
     BoxConstraints constraints,
     double topPad,
+    bool isLandscape,
   ) {
     final colors = context.tawtColors;
     final horizontalPadding = 24.0;
@@ -118,21 +123,35 @@ class FocusLayout extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               SizedBox(height: topPad),
-              Center(child: mode),
-              const SizedBox(height: 24),
-              // Timer hero with integrated task and optional vertical rail
+              // Compact mode selector at top
+              Center(
+                child: ModeSelector(
+                  constraints: BoxConstraints(maxWidth: contentWidth),
+                  isLandscape: isLandscape,
+                ),
+              ),
+              const SizedBox(height: 16),
+              // Main content area with proper constraints
               Flexible(
                 child: LayoutBuilder(
-                  builder: (context, rowConstraints) {
+                  builder: (context, contentConstraints) {
                     if (hasVerticalRail) {
-                      return _buildHeroWithVerticalRail(rowConstraints, colors);
+                      return _buildHeroWithVerticalRail(
+                        contentConstraints,
+                        colors,
+                        isLandscape,
+                      );
                     } else {
-                      return _buildHeroWithHorizontalControls(rowConstraints, colors);
+                      return _buildHeroWithHorizontalControls(
+                        contentConstraints,
+                        colors,
+                        isLandscape,
+                      );
                     }
                   },
                 ),
               ),
-              const SizedBox(height: 36),
+              const SizedBox(height: 24),
             ],
           ),
         ),
@@ -140,10 +159,13 @@ class FocusLayout extends StatelessWidget {
     );
   }
 
-  Widget _buildHeroWithVerticalRail(BoxConstraints constraints, TawtColors colors) {
+  Widget _buildHeroWithVerticalRail(
+    BoxConstraints constraints,
+    TawtColors colors,
+    bool isLandscape,
+  ) {
     final controlWidth = 80.0;
     final availableWidth = constraints.maxWidth - controlWidth;
-    final timerAreaWidth = availableWidth;
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -151,21 +173,15 @@ class FocusLayout extends StatelessWidget {
         // Timer + Task + Cycle area (takes most space)
         Expanded(
           child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: timerAreaWidth),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Center(child: timer),
-                const SizedBox(height: 16),
-                Center(child: task),
-                const SizedBox(height: 16),
-                Center(child: cycle),
-              ],
+            constraints: BoxConstraints(maxWidth: availableWidth),
+            child: _buildHeroContent(
+              constraints.copyWith(maxWidth: availableWidth),
+              colors,
+              isLandscape,
             ),
           ),
         ),
-        // Vertical control rail on the right
+        // Vertical control rail on the right - centered in available height
         SizedBox(
           width: controlWidth,
           child: Center(
@@ -176,18 +192,55 @@ class FocusLayout extends StatelessWidget {
     );
   }
 
-  Widget _buildHeroWithHorizontalControls(BoxConstraints constraints, TawtColors colors) {
+  Widget _buildHeroWithHorizontalControls(
+    BoxConstraints constraints,
+    TawtColors colors,
+    bool isLandscape,
+  ) {
+    return _buildHeroContent(constraints, colors, isLandscape);
+  }
+
+  Widget _buildHeroContent(
+    BoxConstraints constraints,
+    TawtColors colors,
+    bool isLandscape,
+  ) {
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Center(child: timer),
+        // Current task - above timer in landscape, compact
+        if (isLandscape)
+          Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.8),
+              child: IntrinsicWidth(child: task),
+            ),
+          ),
+        if (isLandscape) const SizedBox(height: 12),
+        // Timer - the visual hero
+        Center(
+          child: TimerDisplay(
+            constraints: constraints,
+            isLandscape: isLandscape,
+          ),
+        ),
         const SizedBox(height: 16),
-        Center(child: task),
-        const SizedBox(height: 16),
-        Center(child: cycle),
-        const SizedBox(height: 24),
-        Center(child: controls),
+        // Task in portrait
+        if (!isLandscape)
+          Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: constraints.maxWidth),
+              child: IntrinsicWidth(child: task),
+            ),
+          ),
+        if (!isLandscape) const SizedBox(height: 16),
+        // Cycle indicator - secondary
+        Center(child: CycleLine(viewportSize: viewportSize, layoutMode: layoutMode)),
+        if (!isLandscape) ...[
+          const SizedBox(height: 24),
+          Center(child: controls),
+        ],
       ],
     );
   }

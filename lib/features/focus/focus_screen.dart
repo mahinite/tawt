@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/constants/app_constants.dart';
 import '../../core/theme/tokens.dart';
 import '../settings/presentation/settings_page.dart';
 import '../settings/presentation/settings_panel.dart';
@@ -71,8 +70,8 @@ class FocusScreen extends ConsumerWidget {
                   child: FocusLayout(
                     layoutMode: layoutMode,
                     viewportSize: viewportSize,
-                    mode: ModeSelector(viewportSize: viewportSize),
-                    timer: TimerDisplay(viewportSize: viewportSize),
+                    mode: ModeSelector(constraints: const BoxConstraints(maxWidth: 400), isLandscape: false),
+                    timer: TimerDisplay(constraints: const BoxConstraints(maxWidth: 360), isLandscape: false),
                     cycle: CycleLine(
                       viewportSize: viewportSize,
                       layoutMode: layoutMode,
@@ -105,23 +104,6 @@ class FocusScreen extends ConsumerWidget {
                             color: colors.textSecondary,
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-                ),
-
-                // Bottom-right TAWT brand mark
-                Positioned(
-                  bottom: 16,
-                  right: 20,
-                  child: IgnorePointer(
-                    child: Text(
-                      AppConstants.appName,
-                      style: TextStyle(
-                        fontFamily: 'CourierPrime',
-                        fontSize: 15,
-                        letterSpacing: 5.2,
-                        color: colors.textSecondary,
                       ),
                     ),
                   ),

@@ -5,9 +5,16 @@ import '../../../core/theme/tokens.dart';
 import 'tasks_notifier.dart';
 
 class ActiveTaskLine extends ConsumerWidget {
-  const ActiveTaskLine({super.key, required this.onOpenTasks});
+  const ActiveTaskLine({
+    super.key,
+    required this.onOpenTasks,
+    this.isLandscape = false,
+    this.constraints,
+  });
 
   final VoidCallback onOpenTasks;
+  final bool isLandscape;
+  final BoxConstraints? constraints;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -15,8 +22,12 @@ class ActiveTaskLine extends ConsumerWidget {
     final colors = context.tawtColors;
     final hasTask = activeTask != null;
 
+    final maxWidth = isLandscape
+        ? (constraints?.maxWidth ?? 400) * 0.6
+        : 360.0;
+
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 360),
+      constraints: BoxConstraints(maxWidth: maxWidth),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -42,9 +53,9 @@ class ActiveTaskLine extends ConsumerWidget {
                       splashFactory: InkRipple.splashFactory,
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 120),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: isLandscape ? 12 : 14,
+                          vertical: isLandscape ? 8 : 10,
                         ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(12),
@@ -63,10 +74,10 @@ class ActiveTaskLine extends ConsumerWidget {
                                 TextSpan(
                                   children: [
                                     TextSpan(
-                                      text: 'current task: ',
+                                      text: isLandscape ? '' : 'current task: ',
                                       style: TextStyle(
                                         fontFamily: 'Geist',
-                                        fontSize: 14,
+                                        fontSize: isLandscape ? 13 : 14,
                                         color: colors.textMuted,
                                       ),
                                     ),
@@ -74,7 +85,7 @@ class ActiveTaskLine extends ConsumerWidget {
                                       text: hasTask ? activeTask.title : 'none',
                                       style: TextStyle(
                                         fontFamily: 'Geist',
-                                        fontSize: 14,
+                                        fontSize: isLandscape ? 13 : 14,
                                         fontWeight: hasTask
                                             ? FontWeight.w500
                                             : FontWeight.w400,
@@ -89,14 +100,16 @@ class ActiveTaskLine extends ConsumerWidget {
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),
-                            const SizedBox(width: 8),
-                            Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: hasTask
-                                  ? colors.textSecondary
-                                  : colors.textFaint,
-                            ),
+                            if (!isLandscape) ...[
+                              const SizedBox(width: 8),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 16,
+                                color: hasTask
+                                    ? colors.textSecondary
+                                    : colors.textFaint,
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -104,7 +117,7 @@ class ActiveTaskLine extends ConsumerWidget {
                   ),
                 ),
               ),
-              if (hasTask) ...[
+              if (hasTask && !isLandscape) ...[
                 const SizedBox(width: 8),
                 Tooltip(
                   message: 'Mark Done',
@@ -114,11 +127,11 @@ class ActiveTaskLine extends ConsumerWidget {
                         .read(tasksProvider.notifier)
                         .completeTask(activeTask.id),
                     child: SizedBox(
-                      width: 38,
-                      height: 38,
+                      width: 34,
+                      height: 34,
                       child: Icon(
                         Icons.check_circle_outline_rounded,
-                        size: 18,
+                        size: 16,
                         color: colors.textMuted,
                       ),
                     ),
@@ -132,11 +145,11 @@ class ActiveTaskLine extends ConsumerWidget {
                   customBorder: const CircleBorder(),
                   onTap: onOpenTasks,
                   child: SizedBox(
-                    width: 38,
-                    height: 38,
+                    width: isLandscape ? 34 : 38,
+                    height: isLandscape ? 34 : 38,
                     child: Icon(
                       Icons.format_list_bulleted_rounded,
-                      size: 18,
+                      size: isLandscape ? 16 : 18,
                       color: colors.textSecondary,
                     ),
                   ),
@@ -144,7 +157,7 @@ class ActiveTaskLine extends ConsumerWidget {
               ),
             ],
           ),
-          if (hasTask) ...[
+          if (hasTask && !isLandscape) ...[
             const SizedBox(height: 6),
             SizedBox(
               width: 200,

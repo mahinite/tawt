@@ -55,7 +55,6 @@ void main() {
     expect(find.text('Long Break'), findsOneWidget);
     expect(find.text('Cycles: 0'), findsOneWidget);
     expect(find.text('Next: Short Break'), findsOneWidget);
-    expect(find.text('TAWT'), findsOneWidget);
     expect(find.textContaining('current task:'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
