@@ -45,6 +45,7 @@ class ActiveTaskLine extends ConsumerWidget {
                     color: colors.surfaceSubtle,
                     borderRadius: BorderRadius.circular(12),
                     child: InkWell(
+                      key: const Key('current-task-button'),
                       borderRadius: BorderRadius.circular(12),
                       onTap: onOpenTasks,
                       hoverColor: colors.surfaceActive,
@@ -138,23 +139,6 @@ class ActiveTaskLine extends ConsumerWidget {
                   ),
                 ),
               ],
-              const SizedBox(width: 8),
-              Tooltip(
-                message: 'Tasks',
-                child: InkWell(
-                  customBorder: const CircleBorder(),
-                  onTap: onOpenTasks,
-                  child: SizedBox(
-                    width: isLandscape ? 34 : 38,
-                    height: isLandscape ? 34 : 38,
-                    child: Icon(
-                      Icons.format_list_bulleted_rounded,
-                      size: isLandscape ? 16 : 18,
-                      color: colors.textSecondary,
-                    ),
-                  ),
-                ),
-              ),
             ],
           ),
           if (hasTask && !isLandscape) ...[

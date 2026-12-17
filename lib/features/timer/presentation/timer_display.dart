@@ -31,9 +31,12 @@ class TimerDisplay extends ConsumerWidget {
       liveRegion: true,
       label: 'Remaining time ${formatMmSs(remainingSeconds)}',
       child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: constraints.maxWidth),
+        constraints: BoxConstraints(
+          maxWidth: constraints.maxWidth,
+          maxHeight: isLandscape ? constraints.maxHeight : double.infinity,
+        ),
         child: FittedBox(
-          fit: BoxFit.scaleDown,
+          fit: BoxFit.contain,
           child: Text(
             formatMmSs(remainingSeconds),
             maxLines: 1,

@@ -47,12 +47,10 @@ class FocusLayout extends StatelessWidget {
 
         if (_useExpandedLayout) {
           final content = _buildExpandedLayout(context, constraints, topPad, isLandscape);
-          return SingleChildScrollView(
-            physics: scrollPhysics,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(minHeight: constraints.maxHeight),
-              child: ColoredBox(color: colors.background, child: content),
-            ),
+          // Use a non-scrolling layout for normal viewports; scroll only when content exceeds viewport
+          return ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: constraints.maxHeight),
+            child: ColoredBox(color: colors.background, child: content),
           );
         }
 
@@ -111,13 +109,17 @@ class FocusLayout extends StatelessWidget {
     // Determine if we have enough width for vertical control rail
     final hasVerticalRail = contentWidth > 720;
 
+    // Calculate the actual content area height (viewport minus topPad and mode selector)
+    final modeSelectorHeight = 56.0; // approximate
+    final contentAreaHeight = availableHeight - topPad - modeSelectorHeight - 24;
+
     return Center(
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxWidth: maxContentWidth + horizontalPadding * 2,
-            minHeight: availableHeight,
+            maxHeight: availableHeight,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -131,8 +133,9 @@ class FocusLayout extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 16),
-              // Main content area with proper constraints
-              Flexible(
+              // Main content area - use finite height for proper centering
+              SizedBox(
+                height: contentAreaHeight,
                 child: LayoutBuilder(
                   builder: (context, contentConstraints) {
                     if (hasVerticalRail) {
@@ -151,7 +154,6 @@ class FocusLayout extends StatelessWidget {
                   },
                 ),
               ),
-              const SizedBox(height: 24),
             ],
           ),
         ),
@@ -181,7 +183,7 @@ class FocusLayout extends StatelessWidget {
             ),
           ),
         ),
-        // Vertical control rail on the right - centered in available height
+        // Vertical control rail on the right - centered in the full available height
         SizedBox(
           width: controlWidth,
           child: Center(

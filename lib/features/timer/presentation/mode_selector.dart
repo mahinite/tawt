@@ -102,40 +102,36 @@ class _CompactModeSelector extends ConsumerWidget {
         shape: StadiumBorder(
           side: BorderSide(color: colors.pillInactiveBorder, width: 1),
         ),
-        child: InkWell(
-          customBorder: const StadiumBorder(),
-          onTap: () {},
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              minHeight: 40,
-              maxWidth: maxWidth * 0.6,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            minHeight: 40,
+            maxWidth: maxWidth * 0.6,
+          ),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: hPad,
+              vertical: vPad,
             ),
-            child: Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: hPad,
-                vertical: vPad,
-              ),
-              child: Center(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      activeMode.label,
-                      style: TextStyle(
-                        fontFamily: 'Geist',
-                        fontSize: fontSize,
-                        fontWeight: FontWeight.w500,
-                        color: colors.pillActiveText,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Icon(
-                      Icons.keyboard_arrow_down_rounded,
-                      size: 18,
+            child: Center(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    activeMode.label,
+                    style: TextStyle(
+                      fontFamily: 'Geist',
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w500,
                       color: colors.pillActiveText,
                     ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(width: 6),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 18,
+                    color: colors.pillActiveText,
+                  ),
+                ],
               ),
             ),
           ),

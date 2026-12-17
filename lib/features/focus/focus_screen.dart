@@ -52,6 +52,7 @@ class FocusScreen extends ConsumerWidget {
     final viewportSize = MediaQuery.sizeOf(context);
     final layoutMode = layoutModeFromSize(viewportSize);
     final timerNotifier = ref.read(timerProvider.notifier);
+    final isLandscape = viewportSize.width > viewportSize.height;
 
     return CallbackShortcuts(
       bindings: {
@@ -64,51 +65,63 @@ class FocusScreen extends ConsumerWidget {
         child: Scaffold(
           backgroundColor: colors.background,
           body: SafeArea(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: FocusLayout(
-                    layoutMode: layoutMode,
-                    viewportSize: viewportSize,
-                    mode: ModeSelector(constraints: const BoxConstraints(maxWidth: 400), isLandscape: false),
-                    timer: TimerDisplay(constraints: const BoxConstraints(maxWidth: 360), isLandscape: false),
-                    cycle: CycleLine(
-                      viewportSize: viewportSize,
-                      layoutMode: layoutMode,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                return Stack(
+                  children: [
+                    Positioned.fill(
+                      child: FocusLayout(
+                        layoutMode: layoutMode,
+                        viewportSize: viewportSize,
+                        mode: ModeSelector(
+                          constraints: BoxConstraints(maxWidth: constraints.maxWidth),
+                          isLandscape: isLandscape,
+                        ),
+                        timer: TimerDisplay(
+                          constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.9),
+                          isLandscape: isLandscape,
+                        ),
+                        cycle: CycleLine(
+                          viewportSize: viewportSize,
+                          layoutMode: layoutMode,
+                        ),
+                        controls: TimerControls(viewportSize: viewportSize),
+                        task: ActiveTaskLine(
+                          onOpenTasks: () => _openTasks(context, layoutMode),
+                          isLandscape: isLandscape,
+                          constraints: BoxConstraints(maxWidth: constraints.maxWidth),
+                        ),
+                      ),
                     ),
-                    controls: TimerControls(viewportSize: viewportSize),
-                    task: ActiveTaskLine(
-                      onOpenTasks: () => _openTasks(context, layoutMode),
-                    ),
-                  ),
-                ),
 
-                // Top-right More / Settings trigger
-                Positioned(
-                  top: 8,
-                  right: 8,
-                  child: Tooltip(
-                    message: 'Settings',
-                    child: Material(
-                      color: Colors.transparent,
-                      shape: const CircleBorder(),
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: () => _openSettings(context, layoutMode),
-                        child: SizedBox(
-                          width: 48,
-                          height: 48,
-                          child: Icon(
-                            Icons.more_vert_rounded,
-                            size: 22,
-                            color: colors.textSecondary,
+                    // Top-right More / Settings trigger
+                    Positioned(
+                      top: 8,
+                      right: 8,
+                      child: Tooltip(
+                        message: 'Settings',
+                        child: Material(
+                          color: Colors.transparent,
+                          shape: const CircleBorder(),
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () => _openSettings(context, layoutMode),
+                            child: SizedBox(
+                              width: 48,
+                              height: 48,
+                              child: Icon(
+                                Icons.more_vert_rounded,
+                                size: 22,
+                                color: colors.textSecondary,
+                              ),
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-              ],
+                  ],
+                );
+              },
             ),
           ),
         ),
