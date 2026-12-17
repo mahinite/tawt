@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -67,9 +66,10 @@ class TasksNotifier extends Notifier<TasksState> {
   static const _uuid = Uuid();
 
   _DeletedTaskRecord? _lastDeletedTask;
-  Timer? _undoTimer;
+  int _undoRevision = 0;
 
   bool get hasUndoRecord => _lastDeletedTask != null;
+  int get undoRevision => _undoRevision;
 
   @override
   TasksState build() {
@@ -150,6 +150,7 @@ class TasksNotifier extends Notifier<TasksState> {
       task: deletedTask,
       originalIndex: taskIndex,
     );
+    _undoRevision++;
 
     final wasCurrentTask = state.activeTask?.id == id;
 
@@ -158,7 +159,6 @@ class TasksNotifier extends Notifier<TasksState> {
 
     state = state.copyWith(tasks: updated);
     _persist();
-    _startUndoTimer();
 
     if (wasCurrentTask) {
       advanceTask();
@@ -166,8 +166,9 @@ class TasksNotifier extends Notifier<TasksState> {
     }
   }
 
-  void undoDeletion() {
+  void undoDeletion(int revision) {
     if (_lastDeletedTask == null) return;
+    if (revision != _undoRevision) return;
 
     final record = _lastDeletedTask!;
     final updatedTasks = [...state.tasks];
@@ -180,20 +181,9 @@ class TasksNotifier extends Notifier<TasksState> {
     _lastDeletedTask = null;
   }
 
-  void clearUndoRecord() {
+  void clearUndoRecord(int revision) {
+    if (revision != _undoRevision) return;
     _lastDeletedTask = null;
-    _undoTimer?.cancel();
-    _undoTimer = null;
-  }
-
-  void _startUndoTimer() {
-    _undoTimer?.cancel();
-    _undoTimer = Timer(const Duration(seconds: 5), () {
-      if (_lastDeletedTask != null) {
-        _lastDeletedTask = null;
-        _undoTimer = null;
-      }
-    });
   }
 
   void advanceTask() {

@@ -115,6 +115,19 @@ class TawtTheme {
           side: BorderSide(color: colors.borderStrong),
         ),
       ),
+      snackBarTheme: SnackBarThemeData(
+        backgroundColor: colors.pillActiveBackground,
+        contentTextStyle: TextStyle(
+          fontFamily: 'Geist',
+          color: colors.pillActiveText,
+        ),
+        actionTextColor: colors.pillActiveText,
+        behavior: SnackBarBehavior.floating,
+        elevation: 8,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+      ),
       extensions: [
         colors,
         TawtAmbientTheme.none,
