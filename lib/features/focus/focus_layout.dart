@@ -140,21 +140,10 @@ class FocusLayout extends StatelessWidget {
           left: adjustedHorizontalPadding,
           right: horizontalPadding + controlWidth + controlHorizontalMargin,
           bottom: 0,
-          child: ConstrainedBox(
-            constraints: BoxConstraints.tightFor(width: heroContentWidth),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Center(
-                    child: _buildHeroContent(
-                      BoxConstraints(maxWidth: heroContentWidth, maxHeight: availableHeight),
-                      colors,
-                      isLandscape,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+          child: _buildHeroContent(
+            BoxConstraints(maxWidth: heroContentWidth, maxHeight: availableHeight),
+            colors,
+            isLandscape,
           ),
         ),
 
@@ -195,22 +184,22 @@ class FocusLayout extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 12),
-          // Timer - centered horizontally using explicit heroWidth, expands vertically
-          Flexible(
-            child: Center(
-              child: LayoutBuilder(
-                builder: (context, timerConstraints) {
-                  return TimerDisplay(
-                    constraints: BoxConstraints(
-                      maxWidth: heroWidth,
-                      maxHeight: timerConstraints.maxHeight,
-                    ),
-                    isLandscape: true,
-                  );
-                },
+              // Timer - centered horizontally using explicit heroWidth, expands vertically
+              Flexible(
+                child: Center(
+                  child: LayoutBuilder(
+                    builder: (context, timerConstraints) {
+                      return TimerDisplay(
+                        constraints: BoxConstraints(
+                          maxWidth: heroWidth,
+                          maxHeight: timerConstraints.maxHeight,
+                        ),
+                        isLandscape: true,
+                      );
+                    },
+                  ),
+                ),
               ),
-            ),
-          ),
           const SizedBox(height: 16),
           // Cycle indicator - secondary
           Center(child: CycleLine(viewportSize: viewportSize, layoutMode: layoutMode)),
