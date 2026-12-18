@@ -127,13 +127,14 @@ class TaskItem extends StatelessWidget {
                       }
                     },
                     itemBuilder: (_) => [
-                      PopupMenuItem(
-                        value: 'edit',
-                        child: Text(
-                          'Edit',
-                          style: TextStyle(color: colors.textPrimary),
+                      if (!isCompleted)
+                        PopupMenuItem(
+                          value: 'edit',
+                          child: Text(
+                            'Edit',
+                            style: TextStyle(color: colors.textPrimary),
+                          ),
                         ),
-                      ),
                       PopupMenuItem(
                         value: 'delete',
                         child: Text(

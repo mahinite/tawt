@@ -1413,4 +1413,58 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('TaskItem popup menu options', () {
+    testWidgets('active tab shows Edit and Delete; completed tab shows Delete only and deletes with Undo',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(title: 'Done Task', targetMinutes: 25);
+      final doneId = container.read(tasksProvider).pendingTasks.first.id;
+      container.read(tasksProvider.notifier).completeTask(doneId);
+      container.read(tasksProvider.notifier).addTask(title: 'Active Task', targetMinutes: 25);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      // Active tab menu keeps both Edit and Delete
+      expect(find.text('Active Task'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Edit'), findsOneWidget);
+      expect(find.text('Delete'), findsOneWidget);
+
+      // Dismiss menu and switch to Completed tab
+      await tester.tapAt(const Offset(200, 20));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Completed'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Done Task'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+      await tester.pumpAndSettle();
+
+      // Completed tab menu shows Delete only (no Edit)
+      expect(find.text('Edit'), findsNothing);
+      expect(find.text('Delete'), findsOneWidget);
+
+      // Deleting a completed task works and supports Undo
+      await tester.tap(find.text('Delete'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(container.read(tasksProvider).completedTasks, isEmpty);
+      expect(find.text('Task deleted'), findsOneWidget);
+
+      await tester.tap(find.text('Undo'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(
+        container.read(tasksProvider).completedTasks.map((t) => t.title).toList(),
+        ['Done Task'],
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
 }
