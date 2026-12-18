@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tawt/app.dart';
 import 'package:tawt/core/theme/tawt_theme.dart';
+import 'package:tawt/features/focus/focus_screen.dart';
 import 'package:tawt/features/settings/presentation/settings_notifier.dart';
 import 'package:tawt/features/tasks/presentation/tasks_notifier.dart';
 import 'package:tawt/features/timer/presentation/timer_controls.dart';
@@ -121,28 +122,28 @@ void main() {
     expect(find.textContaining('none'), findsOneWidget);
   });
 
-  testWidgets('task panel creates and completes a task on desktop', (tester) async {
+  testWidgets('tasks page creates and completes a task on desktop', (tester) async {
     final container = await _pumpTawtApp(tester, size: const Size(1440, 900));
 
-    // Tap the current-task button (which opens Tasks panel) - use the key
+    // Tap the current-task button (which opens Tasks page) - use the key
     await tester.tap(find.byKey(const Key('current-task-button')));
     await tester.pumpAndSettle();
 
     expect(find.text('Tasks'), findsOneWidget);
-    expect(find.text('No tasks yet. Create one to get started.'), findsOneWidget);
+    expect(find.text('No active tasks. Create one to get started.'), findsOneWidget);
 
     await tester.enterText(
       find.widgetWithText(TextField, 'What to focus on?'),
       'Write chapter 3',
     );
     await tester.pump();
-    await tester.tap(find.byIcon(Icons.add_rounded).last);
+    await tester.tap(find.byTooltip('Add task'));
     await tester.pumpAndSettle();
 
     expect(find.text('Write chapter 3'), findsWidgets);
 
-    // Close panel and verify inline active task line shows it
-    await tester.tap(find.byTooltip('Close'));
+    // Navigate back using AppBar back button and verify inline active task line shows it
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('Write chapter 3'), findsOneWidget);
@@ -153,7 +154,7 @@ void main() {
     expect(tasksState.tasks.length, 1);
   });
 
-  testWidgets('settings panel switches Dark/Light theme and updates durations',
+  testWidgets('settings page switches Dark/Light theme and updates durations',
       (tester) async {
     final container = await _pumpTawtApp(tester);
 
@@ -449,5 +450,130 @@ void main() {
         expect(find.text('25:00'), findsOneWidget);
       }
     }
+  });
+
+  // Full-screen navigation tests
+  testWidgets('tasks page opens full-screen on mobile portrait', (tester) async {
+    await _pumpTawtApp(tester, size: const Size(390, 844));
+
+    await tester.tap(find.byKey(const Key('current-task-button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Tasks'), findsOneWidget);
+    expect(find.text('No active tasks. Create one to get started.'), findsOneWidget);
+    expect(find.byType(AppBar), findsOneWidget);
+
+    // Create a task
+    await tester.enterText(
+      find.widgetWithText(TextField, 'What to focus on?'),
+      'Mobile task',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('Add task'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Mobile task'), findsWidgets);
+
+    // Navigate back
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Mobile task'), findsOneWidget);
+  });
+
+  testWidgets('tasks page opens full-screen on landscape phone', (tester) async {
+    await _pumpTawtApp(tester, size: const Size(800, 400));
+
+    await tester.tap(find.byKey(const Key('current-task-button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Tasks'), findsOneWidget);
+    expect(find.byType(AppBar), findsOneWidget);
+
+    // Verify tabs are present
+    expect(find.text('Active'), findsOneWidget);
+    expect(find.text('Completed'), findsOneWidget);
+  });
+
+  testWidgets('tasks page opens full-screen on desktop', (tester) async {
+    await _pumpTawtApp(tester, size: const Size(1440, 900));
+
+    await tester.tap(find.byKey(const Key('current-task-button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Tasks'), findsOneWidget);
+    expect(find.byType(AppBar), findsOneWidget);
+  });
+
+  testWidgets('settings page opens full-screen on mobile portrait', (tester) async {
+    await _pumpTawtApp(tester, size: const Size(390, 844));
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.byType(AppBar), findsOneWidget);
+  });
+
+  testWidgets('settings page opens full-screen on landscape phone', (tester) async {
+    await _pumpTawtApp(tester, size: const Size(800, 400));
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.byType(AppBar), findsOneWidget);
+  });
+
+  testWidgets('settings page opens full-screen on desktop', (tester) async {
+    await _pumpTawtApp(tester, size: const Size(1440, 900));
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.byType(AppBar), findsOneWidget);
+  });
+
+  testWidgets('current task remains unchanged after navigation', (tester) async {
+    final container = await _pumpTawtApp(tester);
+
+    // Create a task
+    await tester.tap(find.byKey(const Key('current-task-button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'What to focus on?'),
+      'Persistent task',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('Add task'));
+    await tester.pumpAndSettle();
+
+    // Navigate back to Focus
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+    await tester.pumpAndSettle();
+
+    // Navigate to Tasks again
+    await tester.tap(find.byKey(const Key('current-task-button')));
+    await tester.pumpAndSettle();
+
+    // Current task should still be "Persistent task"
+    expect(container.read(tasksProvider).activeTask?.title, 'Persistent task');
+  });
+
+  testWidgets('no duplicate Focus screens on repeated navigation', (tester) async {
+    await _pumpTawtApp(tester);
+
+    // Navigate to Tasks and back multiple times
+    for (int i = 0; i < 3; i++) {
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+    }
+
+    // Should have exactly one Focus screen (no duplicate routes)
+    final focusScreens = find.byType(FocusScreen);
+    expect(focusScreens, findsOneWidget);
   });
 }

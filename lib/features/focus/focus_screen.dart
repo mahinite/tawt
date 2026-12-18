@@ -4,10 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/tokens.dart';
 import '../settings/presentation/settings_page.dart';
-import '../settings/presentation/settings_panel.dart';
 import '../tasks/presentation/active_task_line.dart';
 import '../tasks/presentation/tasks_page.dart';
-import '../tasks/presentation/task_panel.dart';
 import '../timer/presentation/cycle_line.dart';
 import '../timer/presentation/mode_selector.dart';
 import '../timer/presentation/timer_controls.dart';
@@ -18,32 +16,16 @@ import 'focus_layout.dart';
 class FocusScreen extends ConsumerWidget {
   const FocusScreen({super.key});
 
-  void _openTasks(BuildContext context, LayoutMode layoutMode) {
-    if (layoutMode == LayoutMode.compact) {
-      Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => const TasksPage()),
-      );
-    } else {
-      showTawtPanel(
-        context: context,
-        layoutMode: layoutMode,
-        builder: (_) => const TaskPanel(),
-      );
-    }
+  void _openTasks(BuildContext context) {
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const TasksPage()),
+    );
   }
 
-  void _openSettings(BuildContext context, LayoutMode layoutMode) {
-    if (layoutMode == LayoutMode.compact) {
-      Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => const SettingsPage()),
-      );
-    } else {
-      showTawtPanel(
-        context: context,
-        layoutMode: layoutMode,
-        builder: (_) => const SettingsPanel(),
-      );
-    }
+  void _openSettings(BuildContext context) {
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const SettingsPage()),
+    );
   }
 
   @override
@@ -87,7 +69,7 @@ class FocusScreen extends ConsumerWidget {
                         ),
                         controls: TimerControls(viewportSize: viewportSize),
                         task: ActiveTaskLine(
-                          onOpenTasks: () => _openTasks(context, layoutMode),
+                          onOpenTasks: () => _openTasks(context),
                           isLandscape: isLandscape,
                           constraints: BoxConstraints(maxWidth: constraints.maxWidth),
                         ),
@@ -105,7 +87,7 @@ class FocusScreen extends ConsumerWidget {
                           shape: const CircleBorder(),
                           child: InkWell(
                             customBorder: const CircleBorder(),
-                            onTap: () => _openSettings(context, layoutMode),
+                            onTap: () => _openSettings(context),
                             child: SizedBox(
                               width: 48,
                               height: 48,
@@ -128,38 +110,4 @@ class FocusScreen extends ConsumerWidget {
       ),
     );
   }
-}
-
-Future<void> showTawtPanel({
-  required BuildContext context,
-  required LayoutMode layoutMode,
-  required WidgetBuilder builder,
-}) {
-  final colors = context.tawtColors;
-  if (layoutMode == LayoutMode.compact) {
-    return showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      barrierColor: colors.scrim,
-      backgroundColor: Colors.transparent,
-      builder: builder,
-    );
-  }
-
-  return showDialog<void>(
-    context: context,
-    barrierColor: colors.scrim,
-    builder: (ctx) => Dialog(
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: TawtFluid.modalMaxWidth(MediaQuery.sizeOf(ctx)),
-          maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
-        ),
-        child: builder(ctx),
-      ),
-    ),
-  );
 }
