@@ -331,7 +331,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           fontFamily: 'Geist',
                           fontSize: 12,
                           fontFeatures: const [FontFeature.tabularFigures()],
-                          color: colors.textFaint,
+                          color: colors.textMuted,
                         ),
                       ),
                     ],
@@ -410,7 +410,7 @@ class _SectionHeading extends StatelessWidget {
         fontFamily: 'Geist',
         fontSize: 12.5,
         fontWeight: FontWeight.w600,
-        color: colors.textFaint,
+        color: colors.textMuted,
       ),
     );
   }

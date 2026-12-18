@@ -63,7 +63,7 @@ class ActiveTaskLine extends ConsumerWidget {
                           border: Border.all(
                             color: hasTask
                                 ? colors.borderStrong
-                                : colors.borderSubtle,
+                                : colors.border,
                             width: 1.5,
                           ),
                         ),
@@ -92,7 +92,7 @@ class ActiveTaskLine extends ConsumerWidget {
                                             : FontWeight.w400,
                                         color: hasTask
                                             ? colors.textPrimary
-                                            : colors.textFaint,
+                                            : colors.textMuted,
                                       ),
                                     ),
                                   ],
@@ -108,7 +108,7 @@ class ActiveTaskLine extends ConsumerWidget {
                                 size: 16,
                                 color: hasTask
                                     ? colors.textSecondary
-                                    : colors.textFaint,
+                                    : colors.textMuted,
                               ),
                             ],
                           ],

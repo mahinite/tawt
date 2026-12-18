@@ -99,6 +99,32 @@ class TawtTheme {
           fontWeight: FontWeight.w500,
         ),
       ),
+      appBarTheme: AppBarThemeData(
+        backgroundColor: colors.background,
+        foregroundColor: colors.textPrimary,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        surfaceTintColor: Colors.transparent,
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: colors.surfaceElevated,
+        surfaceTintColor: Colors.transparent,
+        elevation: 2,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: colors.border),
+        ),
+        textStyle: TextStyle(
+          fontFamily: 'Geist',
+          color: colors.textPrimary,
+        ),
+        labelTextStyle: WidgetStatePropertyAll(
+          TextStyle(
+            fontFamily: 'Geist',
+            color: colors.textPrimary,
+          ),
+        ),
+      ),
       dialogTheme: DialogThemeData(
         backgroundColor: colors.surface,
         elevation: 0,

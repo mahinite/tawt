@@ -30,7 +30,7 @@ class TaskItem extends StatelessWidget {
         color: isActive ? colors.surfaceActive : colors.surfaceSubtle,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: isActive ? colors.borderStrong : colors.borderSubtle,
+          color: isActive ? colors.borderStrong : colors.border,
         ),
       ),
       child: Column(
@@ -68,7 +68,7 @@ class TaskItem extends StatelessWidget {
                             decoration:
                                 isCompleted ? TextDecoration.lineThrough : null,
                             color:
-                                isCompleted ? colors.textFaint : colors.textPrimary,
+                                isCompleted ? colors.textMuted : colors.textPrimary,
                           ),
                         ),
                       ),
