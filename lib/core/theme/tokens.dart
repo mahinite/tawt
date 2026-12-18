@@ -39,11 +39,19 @@ class TawtFluid {
     return clampVal(76, math.min(w * 0.086 + 52, h * 0.17), 128);
   }
 
-  /// Landscape-specific timer font sizing based on available width.
-  /// Uses the horizontal space available when the viewport is wider than tall.
-  static double timerFontSizeLandscape(double availableWidth) {
-    // Scale based on width: ~12% of available width, clamped to reasonable bounds
-    return clampVal(96, availableWidth * 0.12, 220);
+  /// Landscape-specific timer font sizing based on available width and height.
+  /// Calculates a generous ceiling from both dimensions; FittedBox scales down to fit actual allocation.
+  static double timerFontSizeLandscape({
+    required double availableWidth,
+    required double availableHeight,
+  }) {
+    // Conservative ceiling: timer shouldn't exceed 50% of width or 60% of height
+    final widthCeiling = availableWidth * 0.5;
+    final heightCeiling = availableHeight * 0.6;
+    final ceiling = math.min(widthCeiling, heightCeiling);
+
+    // Generous range: 72px minimum (scales down via FittedBox), 300px maximum
+    return clampVal(72, ceiling, 300);
   }
 
   static double pillFontSize(Size size) {

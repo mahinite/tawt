@@ -22,7 +22,10 @@ class TimerDisplay extends ConsumerWidget {
     final colors = context.tawtColors;
 
     final fontSize = isLandscape
-        ? TawtFluid.timerFontSizeLandscape(constraints.maxWidth)
+        ? TawtFluid.timerFontSizeLandscape(
+            availableWidth: constraints.maxWidth,
+            availableHeight: constraints.maxHeight,
+          )
         : TawtFluid.timerFontSize(
             Size(constraints.maxWidth, constraints.maxHeight),
           );
@@ -33,7 +36,7 @@ class TimerDisplay extends ConsumerWidget {
       child: ConstrainedBox(
         constraints: BoxConstraints(
           maxWidth: constraints.maxWidth,
-          maxHeight: isLandscape ? constraints.maxHeight : double.infinity,
+          maxHeight: constraints.maxHeight,
         ),
         child: FittedBox(
           fit: BoxFit.contain,
