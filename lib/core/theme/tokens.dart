@@ -33,6 +33,17 @@ class TawtFluid {
     return clampVal(48, math.min(w * 0.08 + 12, h * 0.10), 144);
   }
 
+  /// Landscape-specific top padding that adapts to actual SafeArea height,
+  /// reclaiming vertical space on short viewports while matching [regionTop] on larger screens.
+  static double regionTopLandscape(Size size) {
+    final widthPref = size.width * 0.08 + 12;
+    final heightPref = math.min(
+      size.height * 0.10,
+      math.max(0.0, size.height - 200) * 0.15,
+    );
+    return clampVal(8, math.min(widthPref, heightPref), 144);
+  }
+
   static double timerFontSize(Size size) {
     final w = size.width;
     final h = size.height;
@@ -40,18 +51,19 @@ class TawtFluid {
   }
 
   /// Landscape-specific timer font sizing based on available width and height.
-  /// Calculates a generous ceiling from both dimensions; FittedBox scales down to fit actual allocation.
+  /// Calculates a ceiling from both dimensions; FittedBox scales down to fit actual allocation.
   static double timerFontSizeLandscape({
     required double availableWidth,
     required double availableHeight,
   }) {
-    // Conservative ceiling: timer shouldn't exceed 50% of width or 60% of height
     final widthCeiling = availableWidth * 0.5;
-    final heightCeiling = availableHeight * 0.6;
-    final ceiling = math.min(widthCeiling, heightCeiling);
+    final heightFactor = availableHeight < 160 ? 0.75 : 0.6;
+    final heightCeiling = availableHeight * heightFactor;
+    final ceiling = math.max(16.0, math.min(widthCeiling, heightCeiling));
 
-    // Generous range: 72px minimum (scales down via FittedBox), 300px maximum
-    return clampVal(72, ceiling, 300);
+    // Do not let a nominal floor override actual available dimensions.
+    final minFont = math.min(72.0, ceiling);
+    return clampVal(minFont, ceiling, 300);
   }
 
   static double pillFontSize(Size size) {

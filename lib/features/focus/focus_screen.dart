@@ -31,10 +31,7 @@ class FocusScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = context.tawtColors;
-    final viewportSize = MediaQuery.sizeOf(context);
-    final layoutMode = layoutModeFromSize(viewportSize);
     final timerNotifier = ref.read(timerProvider.notifier);
-    final isLandscape = viewportSize.width > viewportSize.height;
 
     return CallbackShortcuts(
       bindings: {
@@ -49,12 +46,16 @@ class FocusScreen extends ConsumerWidget {
           body: SafeArea(
             child: LayoutBuilder(
               builder: (context, constraints) {
+                final safeSize = constraints.biggest;
+                final layoutMode = layoutModeFromSize(safeSize);
+                final isLandscape = safeSize.width > safeSize.height;
+
                 return Stack(
                   children: [
                     Positioned.fill(
                       child: FocusLayout(
                         layoutMode: layoutMode,
-                        viewportSize: viewportSize,
+                        viewportSize: safeSize,
                         mode: ModeSelector(
                           constraints: BoxConstraints(maxWidth: constraints.maxWidth),
                           isLandscape: isLandscape,
@@ -64,10 +65,10 @@ class FocusScreen extends ConsumerWidget {
                           isLandscape: isLandscape,
                         ),
                         cycle: CycleLine(
-                          viewportSize: viewportSize,
+                          viewportSize: safeSize,
                           layoutMode: layoutMode,
                         ),
-                        controls: TimerControls(viewportSize: viewportSize),
+                        controls: TimerControls(viewportSize: safeSize),
                         task: ActiveTaskLine(
                           onOpenTasks: () => _openTasks(context),
                           isLandscape: isLandscape,

@@ -7,6 +7,22 @@ import 'timer_notifier.dart';
 class TimerControls extends ConsumerWidget {
   const TimerControls({super.key, required this.viewportSize});
 
+  static const double _horizontalPadding = 12.0;
+  static const double _verticalPadding = 10.0;
+  static const double _borderWidth = 1.5;
+  static const double _buttonGap = 14.0;
+  static const double _secondaryButtonSize = 48.0;
+  static const double _primaryButtonSize = 60.0;
+
+  static const double intrinsicWidth =
+      _horizontalPadding * 2 +
+      _borderWidth * 2 +
+      _secondaryButtonSize * 2 +
+      _primaryButtonSize +
+      _buttonGap * 2; // 211.0
+  static const double intrinsicHeight =
+      _verticalPadding * 2 + _borderWidth * 2 + _primaryButtonSize; // 83.0
+
   final Size viewportSize;
 
   @override
@@ -18,11 +34,14 @@ class TimerControls extends ConsumerWidget {
     final mainIconSize = TawtFluid.controlMainIconSize(viewportSize);
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      padding: const EdgeInsets.symmetric(
+        horizontal: _horizontalPadding,
+        vertical: _verticalPadding,
+      ),
       decoration: ShapeDecoration(
         color: colors.controlContainerFill,
         shape: StadiumBorder(
-          side: BorderSide(color: colors.border, width: 1.5),
+          side: BorderSide(color: colors.border, width: _borderWidth),
         ),
       ),
       child: Row(
@@ -35,7 +54,7 @@ class TimerControls extends ConsumerWidget {
             color: colors.textPrimary,
             onTap: notifier.reset,
           ),
-          const SizedBox(width: 14),
+          const SizedBox(width: _buttonGap),
           _PrimaryControlButton(
             tooltip: isRunning ? 'Pause Timer' : 'Start Timer',
             icon: isRunning ? Icons.pause_rounded : Icons.play_arrow_rounded,
@@ -43,7 +62,7 @@ class TimerControls extends ConsumerWidget {
             colors: colors,
             onTap: notifier.toggle,
           ),
-          const SizedBox(width: 14),
+          const SizedBox(width: _buttonGap),
           _SecondaryControlButton(
             tooltip: 'Skip',
             icon: Icons.skip_next_rounded,
@@ -60,6 +79,22 @@ class TimerControls extends ConsumerWidget {
 class VerticalTimerControls extends ConsumerWidget {
   const VerticalTimerControls({super.key, required this.viewportSize});
 
+  static const double _horizontalPadding = 10.0;
+  static const double _verticalPadding = 12.0;
+  static const double _borderWidth = 1.5;
+  static const double _buttonGap = 10.0;
+  static const double _secondaryButtonSize = 48.0;
+  static const double _primaryButtonSize = 60.0;
+
+  static const double intrinsicWidth =
+      _horizontalPadding * 2 + _borderWidth * 2 + _primaryButtonSize; // 83.0
+  static const double intrinsicHeight =
+      _verticalPadding * 2 +
+      _borderWidth * 2 +
+      _secondaryButtonSize * 2 +
+      _primaryButtonSize +
+      _buttonGap * 2; // 203.0
+
   final Size viewportSize;
 
   @override
@@ -71,11 +106,14 @@ class VerticalTimerControls extends ConsumerWidget {
     final mainIconSize = TawtFluid.controlMainIconSize(viewportSize);
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+      padding: const EdgeInsets.symmetric(
+        horizontal: _horizontalPadding,
+        vertical: _verticalPadding,
+      ),
       decoration: ShapeDecoration(
         color: colors.controlContainerFill,
         shape: StadiumBorder(
-          side: BorderSide(color: colors.border, width: 1.5),
+          side: BorderSide(color: colors.border, width: _borderWidth),
         ),
       ),
       child: Column(
@@ -88,7 +126,7 @@ class VerticalTimerControls extends ConsumerWidget {
             color: colors.textPrimary,
             onTap: notifier.reset,
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: _buttonGap),
           _PrimaryControlButton(
             tooltip: isRunning ? 'Pause Timer' : 'Start Timer',
             icon: isRunning ? Icons.pause_rounded : Icons.play_arrow_rounded,
@@ -96,7 +134,7 @@ class VerticalTimerControls extends ConsumerWidget {
             colors: colors,
             onTap: notifier.toggle,
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: _buttonGap),
           _SecondaryControlButton(
             tooltip: 'Skip',
             icon: Icons.skip_next_rounded,
