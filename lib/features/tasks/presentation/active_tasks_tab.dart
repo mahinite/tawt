@@ -201,13 +201,14 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
               ? _emptyState(colors)
               : ReorderableListView.builder(
                   padding: const EdgeInsets.all(16),
+                  buildDefaultDragHandles: false,
                   itemCount: pending.length,
                   onReorderItem: (oldIndex, newIndex) {
                     notifier.reorderTasks(oldIndex, newIndex);
                   },
                   itemBuilder: (context, index) {
                     final task = pending[index];
-                    return ReorderableDragStartListener(
+                    return ReorderableDelayedDragStartListener(
                       key: ValueKey(task.id),
                       index: index,
                       child: TaskItem(

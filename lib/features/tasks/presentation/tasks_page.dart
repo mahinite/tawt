@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/tokens.dart';
 import 'active_tasks_tab.dart';
 import 'completed_tasks_tab.dart';
-import 'tasks_notifier.dart';
 
 class TasksPage extends ConsumerStatefulWidget {
   const TasksPage({super.key});
@@ -71,7 +70,8 @@ class _TasksPageState extends ConsumerState<TasksPage>
           ],
         ),
       ),
-      body: _UndoListener(
+      body: SafeArea(
+        top: false,
         child: TabBarView(
           controller: _tabController,
           children: const [
@@ -81,60 +81,5 @@ class _TasksPageState extends ConsumerState<TasksPage>
         ),
       ),
     );
-  }
-}
-
-class _UndoListener extends ConsumerStatefulWidget {
-  const _UndoListener({required this.child});
-
-  final Widget child;
-
-  @override
-  ConsumerState<_UndoListener> createState() => _UndoListenerState();
-}
-
-class _UndoListenerState extends ConsumerState<_UndoListener> {
-  int _currentRevision = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    ref.listen<TasksState>(tasksProvider, (prev, next) {
-      if (prev == null) return;
-      final notifier = ref.read(tasksProvider.notifier);
-      if (notifier.hasUndoRecord) {
-        final revision = notifier.undoRevision;
-        if (revision != _currentRevision) {
-          _showUndoSnackBar(context, notifier, revision);
-        }
-      }
-    });
-    return widget.child;
-  }
-
-  void _showUndoSnackBar(BuildContext context, TasksNotifier notifier, int revision) {
-    _currentRevision = revision;
-
-    ScaffoldMessenger.of(context).clearSnackBars();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text(
-          'Task deleted',
-          style: TextStyle(fontFamily: 'Geist'),
-        ),
-        action: SnackBarAction(
-          label: 'Undo',
-          onPressed: () {
-            notifier.undoDeletion(revision);
-            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-          },
-        ),
-        duration: const Duration(seconds: 5),
-        persist: false,
-      ),
-    ).closed.then((_) {
-      if (mounted && _currentRevision == revision) {
-        notifier.clearUndoRecord(revision);
-      }
-    });
   }
 }

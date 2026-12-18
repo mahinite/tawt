@@ -1,13 +1,20 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tawt/app.dart';
 import 'package:tawt/core/theme/tawt_theme.dart';
+import 'package:tawt/core/theme/tokens.dart';
 import 'package:tawt/features/focus/focus_screen.dart';
 import 'package:tawt/features/settings/presentation/settings_notifier.dart';
+import 'package:tawt/features/settings/presentation/settings_page.dart';
+import 'package:tawt/features/tasks/presentation/task_edit_page.dart';
+import 'package:tawt/features/tasks/presentation/task_item.dart';
 import 'package:tawt/features/tasks/presentation/tasks_notifier.dart';
+import 'package:tawt/features/tasks/presentation/tasks_page.dart';
 import 'package:tawt/features/timer/presentation/timer_controls.dart';
 import 'package:tawt/features/timer/presentation/timer_notifier.dart';
 import 'package:tawt/features/timer/domain/timer_mode.dart';
@@ -921,6 +928,489 @@ void main() {
       final verticalSize = tester.renderObject<RenderBox>(verticalFinder).size;
       expect(verticalSize.width, closeTo(VerticalTimerControls.intrinsicWidth, 0.01));
       expect(verticalSize.height, closeTo(VerticalTimerControls.intrinsicHeight, 0.01));
+    });
+  });
+
+  group('Android System UI ownership & navigation-bar contrast', () {
+    SystemUiOverlayStyle outerOverlayStyle(WidgetTester tester) {
+      final region = tester.widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+        find
+            .descendant(
+              of: find.byType(TawtApp),
+              matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>),
+            )
+            .first,
+      );
+      return region.value;
+    }
+
+    Color? pageScaffoldBackground(WidgetTester tester, Type pageType) {
+      return tester
+          .widget<Scaffold>(
+            find
+                .descendant(
+                  of: find.byType(pageType),
+                  matching: find.byType(Scaffold),
+                )
+                .first,
+          )
+          .backgroundColor;
+    }
+
+    testWidgets('dark and light themes configure consistent AnnotatedRegion system-bar overlay properties',
+        (tester) async {
+      await _pumpTawtApp(tester);
+
+      // Default dark theme
+      final darkStyle = outerOverlayStyle(tester);
+      expect(darkStyle.statusBarColor, Colors.transparent);
+      expect(darkStyle.statusBarIconBrightness, Brightness.light);
+      expect(darkStyle.statusBarBrightness, Brightness.dark);
+      expect(darkStyle.systemNavigationBarColor, Colors.transparent);
+      expect(darkStyle.systemNavigationBarIconBrightness, Brightness.light);
+      expect(darkStyle.systemNavigationBarContrastEnforced, isFalse);
+
+      // Switch to Light theme on SettingsPage
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Light'));
+      await tester.pumpAndSettle();
+
+      final lightStyle = outerOverlayStyle(tester);
+      expect(lightStyle.statusBarColor, Colors.transparent);
+      expect(lightStyle.statusBarIconBrightness, Brightness.dark);
+      expect(lightStyle.statusBarBrightness, Brightness.light);
+      expect(lightStyle.systemNavigationBarColor, Colors.transparent);
+      expect(lightStyle.systemNavigationBarIconBrightness, Brightness.dark);
+      expect(lightStyle.systemNavigationBarContrastEnforced, isFalse);
+
+      // Switch back to Dark theme and return to FocusScreen
+      await tester.tap(find.text('Dark'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+
+      final restoredDarkStyle = outerOverlayStyle(tester);
+      expect(restoredDarkStyle.statusBarIconBrightness, Brightness.light);
+      expect(restoredDarkStyle.systemNavigationBarIconBrightness, Brightness.light);
+      expect(restoredDarkStyle.systemNavigationBarContrastEnforced, isFalse);
+    });
+
+    testWidgets('does not invoke removed dev.tawt.tawt/system_ui method channel',
+        (tester) async {
+      const legacyChannel = MethodChannel('dev.tawt.tawt/system_ui');
+      final invokedMethods = <String>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(legacyChannel, (call) async {
+        invokedMethods.add(call.method);
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(legacyChannel, null);
+      });
+
+      await _pumpTawtApp(tester);
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Light'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Dark'));
+      await tester.pumpAndSettle();
+
+      expect(invokedMethods, isEmpty);
+    });
+
+    testWidgets('TasksPage protects scrollable content from bottom nav-bar inset in portrait',
+        (tester) async {
+      final container = await _pumpTawtApp(
+        tester,
+        size: const Size(390, 844),
+        viewPadding: const FakeViewPadding(top: 44, bottom: 48),
+      );
+      container.read(tasksProvider.notifier).addTask(
+            title: 'Portrait inset check',
+            targetMinutes: 25,
+          );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      final tabViewRect = tester.getRect(find.byType(TabBarView));
+      final listRect = tester.getRect(find.byType(ReorderableListView));
+      expect(tabViewRect.bottom, lessThanOrEqualTo(844.0 - 48.0 + 0.5));
+      expect(listRect.bottom, lessThanOrEqualTo(844.0 - 48.0 + 0.5));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('TasksPage protects scrollable content from bottom nav-bar and landscape cutout insets',
+        (tester) async {
+      final container = await _pumpTawtApp(
+        tester,
+        size: const Size(800, 400),
+        viewPadding: const FakeViewPadding(left: 48, bottom: 24),
+      );
+      container.read(tasksProvider.notifier).addTask(
+            title: 'Landscape inset check',
+            targetMinutes: 25,
+          );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      final tabViewRect = tester.getRect(find.byType(TabBarView));
+      final listRect = tester.getRect(find.byType(ReorderableListView));
+      expect(tabViewRect.left, greaterThanOrEqualTo(48.0 - 0.5));
+      expect(tabViewRect.bottom, lessThanOrEqualTo(400.0 - 24.0 + 0.5));
+      expect(listRect.left, greaterThanOrEqualTo(48.0 - 0.5));
+      expect(listRect.bottom, lessThanOrEqualTo(400.0 - 24.0 + 0.5));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('theme switching and system-bar overlay propagate across Focus, Settings, Tasks, and TaskEdit pages',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(
+            title: 'Verify theme propagation',
+            targetMinutes: 25,
+          );
+      await tester.pumpAndSettle();
+
+      // Verify dark surfaces and overlay on Focus -> Tasks -> TaskEdit -> Settings
+      expect(pageScaffoldBackground(tester, FocusScreen), TawtColors.dark.background);
+      expect(outerOverlayStyle(tester).systemNavigationBarIconBrightness, Brightness.light);
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+      expect(pageScaffoldBackground(tester, TasksPage), TawtColors.dark.background);
+
+      await tester.tap(find.text('Verify theme propagation'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TaskEditPage), findsOneWidget);
+      expect(pageScaffoldBackground(tester, TaskEditPage), TawtColors.dark.background);
+
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+
+      // Switch to Light theme in Settings
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      expect(pageScaffoldBackground(tester, SettingsPage), TawtColors.dark.background);
+
+      await tester.tap(find.text('Light'));
+      await tester.pumpAndSettle();
+      expect(pageScaffoldBackground(tester, SettingsPage), TawtColors.light.background);
+      expect(outerOverlayStyle(tester).statusBarIconBrightness, Brightness.dark);
+      expect(outerOverlayStyle(tester).systemNavigationBarIconBrightness, Brightness.dark);
+      expect(outerOverlayStyle(tester).systemNavigationBarContrastEnforced, isFalse);
+
+      // Verify Light theme and overlay persist across Focus, Tasks, and TaskEdit
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+      expect(pageScaffoldBackground(tester, FocusScreen), TawtColors.light.background);
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+      expect(pageScaffoldBackground(tester, TasksPage), TawtColors.light.background);
+
+      await tester.tap(find.text('Verify theme propagation'));
+      await tester.pumpAndSettle();
+      expect(pageScaffoldBackground(tester, TaskEditPage), TawtColors.light.background);
+      expect(outerOverlayStyle(tester).systemNavigationBarIconBrightness, Brightness.dark);
+      expect(outerOverlayStyle(tester).systemNavigationBarContrastEnforced, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Task list scroll vs long-press drag reordering', () {
+    Future<void> seedAndOpenTasks(
+      WidgetTester tester,
+      ProviderContainer container,
+      int count,
+    ) async {
+      for (var i = 0; i < count; i++) {
+        container.read(tasksProvider.notifier).addTask(
+              title: 'Task $i',
+              targetMinutes: 25,
+            );
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> longPressAndDragDown(
+      WidgetTester tester,
+      Finder itemFinder,
+      double deltaY,
+    ) async {
+      final cardFinder = find
+          .ancestor(
+            of: itemFinder,
+            matching: find.byType(TaskItem),
+          )
+          .first;
+      final start = tester.getCenter(cardFinder);
+      final gesture = await tester.startGesture(start);
+      await tester.pump();
+      await tester.pump(kLongPressTimeout + const Duration(milliseconds: 100));
+      await tester.pump();
+
+      const steps = 6;
+      final stepDelta = Offset(0, deltaY / steps);
+      for (var i = 0; i < steps; i++) {
+        await gesture.moveBy(stepDelta);
+        await tester.pump();
+      }
+
+      await gesture.up();
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('vertical swipe scrolls without reordering in portrait, landscape, and short landscape',
+        (tester) async {
+      const viewports = [
+        Size(390, 844), // portrait
+        Size(800, 400), // landscape
+        Size(568, 320), // short landscape
+      ];
+
+      for (final size in viewports) {
+        final container = await _pumpTawtApp(tester, size: size);
+        await seedAndOpenTasks(tester, container, 12);
+
+        final scrollState = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byType(ReorderableListView),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        expect(scrollState.position.pixels, 0.0);
+
+        // Normal immediate vertical swipe across a card must scroll, not reorder
+        await tester.drag(find.text('Task 0'), const Offset(0, -120));
+        await tester.pumpAndSettle();
+
+        expect(scrollState.position.pixels, greaterThan(0.0),
+            reason: 'Vertical swipe should scroll list at $size');
+        expect(
+          container.read(tasksProvider).pendingTasks.first.title,
+          'Task 0',
+          reason: 'Vertical swipe must not reorder tasks at $size',
+        );
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      }
+    });
+
+    testWidgets('long-press initiates drag reordering across portrait, landscape, and short landscape',
+        (tester) async {
+      const viewports = [
+        Size(390, 844), // portrait
+        Size(800, 400), // landscape
+        Size(568, 320), // short landscape
+      ];
+
+      for (final size in viewports) {
+        final container = await _pumpTawtApp(tester, size: size);
+        await seedAndOpenTasks(tester, container, 4);
+
+        await longPressAndDragDown(tester, find.text('Task 0'), 120);
+
+        final titles = container
+            .read(tasksProvider)
+            .pendingTasks
+            .map((t) => t.title)
+            .toList();
+        expect(titles.first, 'Task 1',
+            reason: 'Long-press drag should reorder Task 0 below Task 1 at $size');
+        expect(titles, containsAllInOrder(['Task 1', 'Task 0', 'Task 2', 'Task 3']));
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      }
+    });
+
+    testWidgets('long-press reordering the first task promotes new active task and pauses running pomodoro timer',
+        (tester) async {
+      final container = await _pumpTawtApp(tester, size: const Size(390, 844));
+      container.read(tasksProvider.notifier).addTask(title: 'Task 0', targetMinutes: 25);
+      container.read(tasksProvider.notifier).addTask(title: 'Task 1', targetMinutes: 25);
+      await tester.pumpAndSettle();
+
+      // Start timer while Task 0 is active
+      await tester.tap(find.byTooltip('Start Timer'));
+      await tester.pump();
+      expect(container.read(timerProvider).running, isTrue);
+      expect(container.read(tasksProvider).activeTask?.title, 'Task 0');
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      await longPressAndDragDown(tester, find.text('Task 0'), 120);
+
+      expect(container.read(tasksProvider).activeTask?.title, 'Task 1');
+      expect(container.read(timerProvider).running, isFalse);
+
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Task 1'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Undo snackbar cross-navigation lifecycle', () {
+    Future<void> deleteFirstTask(WidgetTester tester) async {
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+    }
+
+    testWidgets('Undo on TasksPage restores task at original index and dismisses snackbar immediately',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(title: 'First task', targetMinutes: 25);
+      container.read(tasksProvider.notifier).addTask(title: 'Second task', targetMinutes: 25);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      await deleteFirstTask(tester);
+      expect(find.text('Task deleted'), findsOneWidget);
+      expect(container.read(tasksProvider).pendingTasks.map((t) => t.title), ['Second task']);
+
+      await tester.tap(find.text('Undo'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('Task deleted'), findsNothing);
+      expect(
+        container.read(tasksProvider).pendingTasks.map((t) => t.title).toList(),
+        ['First task', 'Second task'],
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Undo on FocusScreen after navigating back restores task and dismisses snackbar immediately',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(title: 'First task', targetMinutes: 25);
+      container.read(tasksProvider.notifier).addTask(title: 'Second task', targetMinutes: 25);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      await deleteFirstTask(tester);
+      expect(find.text('Task deleted'), findsOneWidget);
+
+      // Navigate back to FocusScreen while snackbar is still active
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(FocusScreen), findsOneWidget);
+      expect(find.text('Task deleted'), findsOneWidget);
+      expect(find.textContaining('Second task'), findsOneWidget);
+
+      // Press Undo from FocusScreen; snackbar must dismiss immediately (< 5s timeout)
+      await tester.tap(find.text('Undo'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('Task deleted'), findsNothing);
+      expect(
+        container.read(tasksProvider).pendingTasks.map((t) => t.title).toList(),
+        ['First task', 'Second task'],
+      );
+      expect(find.textContaining('First task'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('snackbar dismisses automatically after 5 seconds across navigation and clears undo record',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(title: 'Timed task', targetMinutes: 25);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      await deleteFirstTask(tester);
+      expect(find.text('Task deleted'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('Task deleted'), findsOneWidget);
+
+      // Advance past 5-second auto-dismiss duration
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('Task deleted'), findsNothing);
+      expect(container.read(tasksProvider.notifier).hasUndoRecord, isFalse);
+
+      // Re-opening TasksPage and adding a task must not revive an expired snackbar
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'What to focus on?'),
+        'Fresh task',
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('Add task'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Task deleted'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('newer deletion replaces older undo snackbar and older timeout cannot dismiss newer snackbar',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(title: 'Task A', targetMinutes: 25);
+      container.read(tasksProvider.notifier).addTask(title: 'Task B', targetMinutes: 25);
+      container.read(tasksProvider.notifier).addTask(title: 'Task C', targetMinutes: 25);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      // Delete Task A -> snackbar #1
+      await deleteFirstTask(tester);
+      expect(find.text('Task deleted'), findsOneWidget);
+
+      // Wait 2s, then delete Task B -> snackbar #2 replaces #1
+      await tester.pump(const Duration(seconds: 2));
+      await deleteFirstTask(tester);
+      expect(find.text('Task deleted'), findsOneWidget);
+
+      // Wait 3.5s (5.5s since Task A deleted, 3.5s since Task B deleted):
+      // stale callback from Task A must not dismiss or clear Task B's snackbar
+      await tester.pump(const Duration(milliseconds: 3500));
+      expect(find.text('Task deleted'), findsOneWidget);
+      expect(container.read(tasksProvider.notifier).hasUndoRecord, isTrue);
+
+      // Pressing Undo restores only Task B (latest deletion) and dismisses immediately
+      await tester.tap(find.text('Undo'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('Task deleted'), findsNothing);
+      expect(
+        container.read(tasksProvider).pendingTasks.map((t) => t.title).toList(),
+        ['Task B', 'Task C'],
+      );
+      expect(tester.takeException(), isNull);
     });
   });
 }

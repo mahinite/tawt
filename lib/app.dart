@@ -5,9 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/theme/tawt_theme.dart';
 import 'features/focus/focus_screen.dart';
 import 'features/settings/presentation/settings_notifier.dart';
+import 'features/tasks/presentation/tasks_notifier.dart';
 import 'features/timer/presentation/timer_notifier.dart';
-
-const MethodChannel _systemUiChannel = MethodChannel('dev.tawt.tawt/system_ui');
 
 class TawtApp extends ConsumerStatefulWidget {
   const TawtApp({super.key});
@@ -17,7 +16,10 @@ class TawtApp extends ConsumerStatefulWidget {
 }
 
 class _TawtAppState extends ConsumerState<TawtApp> {
+  final GlobalKey<ScaffoldMessengerState> _scaffoldMessengerKey =
+      GlobalKey<ScaffoldMessengerState>();
   late final AppLifecycleListener _lifecycleListener;
+  int _handledUndoRevision = 0;
 
   @override
   void initState() {
@@ -30,7 +32,6 @@ class _TawtAppState extends ConsumerState<TawtApp> {
         ref.read(timerProvider.notifier).reconcileWithClock();
       },
     );
-    _updateSystemBars(ref.read(settingsProvider).themeId);
   }
 
   @override
@@ -39,13 +40,40 @@ class _TawtAppState extends ConsumerState<TawtApp> {
     super.dispose();
   }
 
-  Future<void> _updateSystemBars(String themeId) async {
-    final isDark = themeId != TawtTheme.lightId;
-    try {
-      await _systemUiChannel.invokeMethod('setSystemBarsLight', {'isLight': !isDark});
-    } on PlatformException catch (_) {
-      // Ignore if channel not available (e.g., on non-Android platforms)
-    }
+  void _showUndoSnackBar(TasksNotifier notifier, int revision) {
+    final messenger = _scaffoldMessengerKey.currentState;
+    if (messenger == null) return;
+
+    _handledUndoRevision = revision;
+    messenger.clearSnackBars();
+
+    final controller = messenger.showSnackBar(
+      SnackBar(
+        content: const Text(
+          'Task deleted',
+          style: TextStyle(fontFamily: 'Geist'),
+        ),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () {
+            notifier.undoDeletion(revision);
+            if (_handledUndoRevision == revision) {
+              _scaffoldMessengerKey.currentState?.hideCurrentSnackBar(
+                reason: SnackBarClosedReason.action,
+              );
+            }
+          },
+        ),
+        duration: const Duration(seconds: 5),
+        persist: false,
+      ),
+    );
+
+    controller.closed.then((_) {
+      if (mounted && _handledUndoRevision == revision) {
+        ref.read(tasksProvider.notifier).clearUndoRecord(revision);
+      }
+    });
   }
 
   @override
@@ -53,9 +81,14 @@ class _TawtAppState extends ConsumerState<TawtApp> {
     final themeId = ref.watch(settingsProvider.select((s) => s.themeId));
     final isDark = themeId != TawtTheme.lightId;
 
-    ref.listen<String>(settingsProvider.select((s) => s.themeId), (prev, next) {
-      if (prev != next) {
-        _updateSystemBars(next);
+    ref.listen<TasksState>(tasksProvider, (prev, next) {
+      if (prev == null) return;
+      final notifier = ref.read(tasksProvider.notifier);
+      if (notifier.hasUndoRecord) {
+        final revision = notifier.undoRevision;
+        if (revision != _handledUndoRevision) {
+          _showUndoSnackBar(notifier, revision);
+        }
       }
     });
 
@@ -66,16 +99,19 @@ class _TawtAppState extends ConsumerState<TawtApp> {
               statusBarIconBrightness: Brightness.light,
               systemNavigationBarColor: Colors.transparent,
               systemNavigationBarIconBrightness: Brightness.light,
+              systemNavigationBarContrastEnforced: false,
             )
           : SystemUiOverlayStyle.dark.copyWith(
               statusBarColor: Colors.transparent,
               statusBarIconBrightness: Brightness.dark,
               systemNavigationBarColor: Colors.transparent,
               systemNavigationBarIconBrightness: Brightness.dark,
+              systemNavigationBarContrastEnforced: false,
             ),
       child: MaterialApp(
         title: 'TAWT',
         debugShowCheckedModeBanner: false,
+        scaffoldMessengerKey: _scaffoldMessengerKey,
         theme: TawtTheme.light(),
         darkTheme: TawtTheme.dark(),
         themeMode: TawtTheme.themeModeFromId(themeId),
