@@ -8,6 +8,7 @@ import 'package:tawt/core/theme/tawt_theme.dart';
 import 'package:tawt/features/settings/presentation/settings_notifier.dart';
 import 'package:tawt/features/tasks/presentation/tasks_notifier.dart';
 import 'package:tawt/features/timer/presentation/timer_notifier.dart';
+import 'package:tawt/features/timer/domain/timer_mode.dart';
 import 'package:tawt/shared/providers/app_providers.dart';
 import 'package:tawt/shared/services/notification_service.dart';
 import 'package:tawt/shared/services/sound_service.dart';
@@ -190,5 +191,51 @@ void main() {
       expect(find.text('25:00'), findsOneWidget);
       expect(tester.takeException(), isNull, reason: 'Overflow at $size');
     }
+  });
+
+  testWidgets('compact landscape mode selector is content-sized, not full-width',
+      (tester) async {
+    // Test at a typical landscape phone size
+    await _pumpTawtApp(tester, size: const Size(800, 400));
+
+    // Find the mode selector widget
+    final selectorFinder = find.byWidgetPredicate((widget) {
+      return widget is PopupMenuButton<TimerMode>;
+    });
+
+    expect(selectorFinder, findsOneWidget);
+
+    // Get the selector's render box and its parent's render box
+    final selectorBox = tester.renderObject<RenderBox>(selectorFinder);
+    final parentBox = tester.renderObject<RenderBox>(
+      find.ancestor(
+        of: selectorFinder,
+        matching: find.byType(Stack),
+      ).first,
+    );
+
+    final selectorWidth = selectorBox.size.width;
+    final parentWidth = parentBox.size.width;
+
+    // The selector should be substantially smaller than the parent
+    // Using a threshold of 50% - the selector should not take more than half the available width
+    expect(selectorWidth, lessThan(parentWidth * 0.5),
+        reason: 'Compact selector width ($selectorWidth) should be less than 50% of parent width ($parentWidth)');
+
+    // Also verify it's not trivially small (at least some reasonable minimum)
+    expect(selectorWidth, greaterThan(80),
+        reason: 'Compact selector should have reasonable minimum width');
+
+    // Verify mode switching still works
+    await tester.tap(selectorFinder);
+    await tester.pumpAndSettle();
+
+    // Find and tap a different mode
+    final shortBreakItem = find.text('Short Break');
+    expect(shortBreakItem, findsOneWidget);
+    await tester.tap(shortBreakItem);
+    await tester.pumpAndSettle();
+
+    expect(find.text('05:00'), findsOneWidget);
   });
 }

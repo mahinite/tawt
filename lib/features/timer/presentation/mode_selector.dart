@@ -32,7 +32,6 @@ class ModeSelector extends ConsumerWidget {
     if (isLandscape) {
       return _CompactModeSelector(
         activeMode: activeMode,
-        fontSize: fontSize,
         colors: colors,
       );
     }
@@ -60,61 +59,66 @@ class ModeSelector extends ConsumerWidget {
 class _CompactModeSelector extends ConsumerWidget {
   const _CompactModeSelector({
     required this.activeMode,
-    required this.fontSize,
     required this.colors,
   });
 
   final TimerMode activeMode;
-  final double fontSize;
   final TawtColors colors;
+
+  static const double _fontSize = 13.0;
+  static const double _hPad = 10.0;
+  static const double _vPad = 6.0;
+  static const double _arrowSize = 14.0;
+  static const double _textArrowGap = 3.0;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return PopupMenuButton<TimerMode>(
-      initialValue: activeMode,
-      tooltip: 'Timer mode',
-      onSelected: (mode) => ref.read(timerProvider.notifier).switchMode(mode),
-      itemBuilder: (context) => TimerMode.values.map((mode) {
-        return PopupMenuItem<TimerMode>(
-          value: mode,
-          child: Text(
-            mode.label,
-            style: TextStyle(
-              fontFamily: 'Geist',
-              fontSize: fontSize,
-              fontWeight: FontWeight.w500,
-              color: colors.textPrimary,
+    return IntrinsicWidth(
+      child: PopupMenuButton<TimerMode>(
+        initialValue: activeMode,
+        tooltip: 'Timer mode',
+        onSelected: (mode) => ref.read(timerProvider.notifier).switchMode(mode),
+        itemBuilder: (context) => TimerMode.values.map((mode) {
+          return PopupMenuItem<TimerMode>(
+            value: mode,
+            child: Text(
+              mode.label,
+              style: const TextStyle(
+                fontFamily: 'Geist',
+                fontSize: _fontSize,
+                fontWeight: FontWeight.w500,
+              ),
             ),
+          );
+        }).toList(),
+        child: Material(
+          color: colors.pillActiveBackground,
+          shape: StadiumBorder(
+            side: BorderSide(color: colors.pillInactiveBorder, width: 1),
           ),
-        );
-      }).toList(),
-      child: Material(
-        color: colors.pillActiveBackground,
-        shape: StadiumBorder(
-          side: BorderSide(color: colors.pillInactiveBorder, width: 1),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          child: Center(
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  activeMode.label,
-                  style: TextStyle(
-                    fontFamily: 'Geist',
-                    fontSize: fontSize,
-                    fontWeight: FontWeight.w500,
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: _hPad, vertical: _vPad),
+            child: Center(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    activeMode.label,
+                    style: TextStyle(
+                      fontFamily: 'Geist',
+                      fontSize: _fontSize,
+                      fontWeight: FontWeight.w500,
+                      color: colors.pillActiveText,
+                    ),
+                  ),
+                  SizedBox(width: _textArrowGap),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: _arrowSize,
                     color: colors.pillActiveText,
                   ),
-                ),
-                const SizedBox(width: 4),
-                Icon(
-                  Icons.keyboard_arrow_down_rounded,
-                  size: 16,
-                  color: colors.pillActiveText,
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
