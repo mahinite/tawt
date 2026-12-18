@@ -107,60 +107,48 @@ class FocusLayout extends StatelessWidget {
 
     // Determine if we have enough width for vertical control rail
     final hasVerticalRail = contentWidth > 720;
+    final controlWidth = hasVerticalRail ? 80.0 : 0.0;
+    final controlHorizontalMargin = hasVerticalRail ? horizontalPadding + 4.0 : 0.0;
 
-    // Use a Stack so the vertical control rail can be centered against the full viewport
+    // Hero region excludes control rail width and its margin
+    final heroContentWidth = contentWidth - controlWidth - controlHorizontalMargin;
+
+    // Use a Stack so elements can be independently positioned
     return Stack(
       fit: StackFit.expand,
       children: [
         // Background
         ColoredBox(color: colors.background),
-        // Main content column (header + hero area)
-        Center(
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
+
+        // TOP-LEFT: Mode selector aligned with content horizontal inset
+        Positioned(
+          top: topPad,
+          left: horizontalPadding,
+          child: ModeSelector(
+            constraints: BoxConstraints(maxWidth: contentWidth),
+            isLandscape: isLandscape,
+          ),
+        ),
+
+        // HERO AREA: Timer centered in hero region (excluding control rail)
+        Positioned(
+          top: topPad,
+          left: horizontalPadding,
+          right: horizontalPadding + controlWidth + controlHorizontalMargin,
+          bottom: 0,
+          child: Center(
             child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: maxContentWidth + horizontalPadding * 2,
-                maxHeight: availableHeight,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(height: topPad),
-                  // Compact mode selector at top
-                  Center(
-                    child: ModeSelector(
-                      constraints: BoxConstraints(maxWidth: contentWidth),
-                      isLandscape: isLandscape,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  // Main hero area - takes remaining space, centered vertically
-                  Flexible(
-                    child: LayoutBuilder(
-                      builder: (context, contentConstraints) {
-                        if (hasVerticalRail) {
-                          return _buildHeroWithVerticalRail(
-                            contentConstraints,
-                            colors,
-                            isLandscape,
-                          );
-                        } else {
-                          return _buildHeroWithHorizontalControls(
-                            contentConstraints,
-                            colors,
-                            isLandscape,
-                          );
-                        }
-                      },
-                    ),
-                  ),
-                ],
+              constraints: BoxConstraints(maxWidth: heroContentWidth),
+              child: _buildHeroContent(
+                BoxConstraints(maxWidth: heroContentWidth, maxHeight: availableHeight),
+                colors,
+                isLandscape,
               ),
             ),
           ),
         ),
-        // Vertical control rail - centered against FULL viewport height, independent of header
+
+        // VERTICAL CONTROL RAIL: Centered against FULL viewport height, independent of hero
         if (hasVerticalRail)
           Positioned.fill(
             child: Align(
@@ -173,42 +161,6 @@ class FocusLayout extends StatelessWidget {
           ),
       ],
     );
-  }
-
-  Widget _buildHeroWithVerticalRail(
-    BoxConstraints constraints,
-    TawtColors colors,
-    bool isLandscape,
-  ) {
-    final controlWidth = 80.0;
-    final availableWidth = constraints.maxWidth - controlWidth;
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        // Timer + Task + Cycle area (takes most space)
-        Expanded(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: availableWidth),
-            child: _buildHeroContent(
-              constraints.copyWith(maxWidth: availableWidth),
-              colors,
-              isLandscape,
-            ),
-          ),
-        ),
-        // Space for the control rail (handled by Stack overlay)
-        SizedBox(width: controlWidth),
-      ],
-    );
-  }
-
-  Widget _buildHeroWithHorizontalControls(
-    BoxConstraints constraints,
-    TawtColors colors,
-    bool isLandscape,
-  ) {
-    return _buildHeroContent(constraints, colors, isLandscape);
   }
 
   Widget _buildHeroContent(
