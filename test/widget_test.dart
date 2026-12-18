@@ -905,5 +905,22 @@ void main() {
       expectInsideSafeArea(rectOf(tester, find.byTooltip('Reset cycle count')), safeRect, 'ResetCycle', const Size(568, 320));
       expectInsideSafeArea(rectOf(tester, timerTextFinder()), safeRect, 'TimerDisplay', const Size(568, 320));
     });
+
+    testWidgets('TimerControls and VerticalTimerControls intrinsic dimensions match actual RenderBox sizes',
+        (tester) async {
+      await _pumpTawtApp(tester, size: const Size(568, 320));
+      final horizontalFinder = find.byType(TimerControls);
+      expect(horizontalFinder, findsOneWidget);
+      final horizontalSize = tester.renderObject<RenderBox>(horizontalFinder).size;
+      expect(horizontalSize.width, closeTo(TimerControls.intrinsicWidth, 0.01));
+      expect(horizontalSize.height, closeTo(TimerControls.intrinsicHeight, 0.01));
+
+      await _pumpTawtApp(tester, size: const Size(800, 400));
+      final verticalFinder = find.byType(VerticalTimerControls);
+      expect(verticalFinder, findsOneWidget);
+      final verticalSize = tester.renderObject<RenderBox>(verticalFinder).size;
+      expect(verticalSize.width, closeTo(VerticalTimerControls.intrinsicWidth, 0.01));
+      expect(verticalSize.height, closeTo(VerticalTimerControls.intrinsicHeight, 0.01));
+    });
   });
 }
