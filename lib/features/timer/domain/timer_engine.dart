@@ -37,6 +37,7 @@ class TimerEngine {
     required this._onPomodoroTick,
     this._onPlayCompletionSound,
     this._onScheduleChanged,
+    this._onFlushTaskTime,
     TimerFactory? timerFactory,
     AutoStartScheduler? autoStartScheduler,
   })  : _timerFactory = timerFactory ??
@@ -53,6 +54,10 @@ class TimerEngine {
   final void Function(int remainingSeconds, int cycleCount) _onPomodoroTick;
   final void Function()? _onPlayCompletionSound;
   final void Function(int? endTimestampMs, TimerMode mode)? _onScheduleChanged;
+
+  /// Invoked BEFORE clearing or mutating Pomodoro timestamps so task time can
+  /// be flushed against the original [endTimestampMs].
+  final void Function(int? endTimestampMs, bool clearInterval)? _onFlushTaskTime;
   final TimerFactory _timerFactory;
   final AutoStartScheduler _autoStartScheduler;
 
@@ -83,6 +88,9 @@ class TimerEngine {
   void pause() {
     if (_disposed) return;
     final state = _getTimerState();
+    if (state.running && state.mode == TimerMode.pomodoro) {
+      _onFlushTaskTime?.call(state.endTimestampMs, true);
+    }
     if (state.running && state.endTimestampMs != null) {
       final remaining = _computeRemaining(state.endTimestampMs!);
       final updated = state.copyWith(
@@ -113,6 +121,9 @@ class TimerEngine {
     if (_disposed) return;
     _clearTicker();
     final state = _getTimerState();
+    if (state.running && state.mode == TimerMode.pomodoro) {
+      _onFlushTaskTime?.call(state.endTimestampMs, true);
+    }
     _onScheduleChanged?.call(null, state.mode);
     _applyMode(state.mode);
   }
@@ -120,6 +131,10 @@ class TimerEngine {
   void switchMode(TimerMode mode) {
     if (_disposed) return;
     _clearTicker();
+    final state = _getTimerState();
+    if (state.running && state.mode == TimerMode.pomodoro) {
+      _onFlushTaskTime?.call(state.endTimestampMs, true);
+    }
     _onScheduleChanged?.call(null, mode);
     _applyMode(mode);
   }
@@ -161,6 +176,9 @@ class TimerEngine {
       // Notification already fired while backgrounded; suppress duplicate chime.
       _completeCurrentSession(playSound: false);
     } else {
+      if (state.mode == TimerMode.pomodoro) {
+        _onFlushTaskTime?.call(state.endTimestampMs, false);
+      }
       _ensureTicker();
     }
   }
@@ -222,6 +240,10 @@ class TimerEngine {
       _clearTicker();
       final state = _getTimerState();
       final settings = _getSettings();
+
+      if (state.running && state.mode == TimerMode.pomodoro) {
+        _onFlushTaskTime?.call(state.endTimestampMs, true);
+      }
 
       _onScheduleChanged?.call(null, state.mode);
 

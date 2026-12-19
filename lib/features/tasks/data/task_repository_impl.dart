@@ -9,6 +9,8 @@ class SharedPrefsTaskRepository implements TaskRepository {
   static const String storageKey = 'tawt-tasks-storage';
 
   final SharedPreferences _prefs;
+  int _writeRevision = 0;
+  Future<void> _saveChain = Future<void>.value();
 
   @override
   TasksSnapshot load() {
@@ -23,17 +25,53 @@ class SharedPrefsTaskRepository implements TaskRepository {
           .whereType<Map<String, dynamic>>()
           .map(Task.fromJson)
           .toList(growable: false);
-      return TasksSnapshot(tasks: tasks);
+
+      final rawTaskId = decoded['activeIntervalTaskId'];
+      final rawStartMs = decoded['activeIntervalStartMs'];
+      final hasValidAnchor = rawTaskId is String &&
+          rawTaskId.isNotEmpty &&
+          rawStartMs is num &&
+          rawStartMs.isFinite;
+
+      final rawSnapshotRevision = decoded['snapshotRevision'];
+      final snapshotRevision = rawSnapshotRevision is int &&
+              rawSnapshotRevision >= 0
+          ? rawSnapshotRevision
+          : 0;
+
+      return TasksSnapshot(
+        tasks: tasks,
+        activeIntervalTaskId: hasValidAnchor ? rawTaskId : null,
+        activeIntervalStartMs: hasValidAnchor ? rawStartMs.toInt() : null,
+        snapshotRevision: snapshotRevision,
+      );
     } catch (_) {
       return const TasksSnapshot(tasks: []);
     }
   }
 
   @override
-  Future<void> save(List<Task> tasks) async {
-    final payload = {
-      'tasks': tasks.map((t) => t.toJson()).toList(growable: false),
-    };
-    await _prefs.setString(storageKey, jsonEncode(payload));
+  Future<void> save(TasksSnapshot snapshot) {
+    final hasValidAnchor = snapshot.activeIntervalTaskId != null &&
+        snapshot.activeIntervalTaskId!.isNotEmpty &&
+        snapshot.activeIntervalStartMs != null;
+
+    final encoded = jsonEncode({
+      'tasks': snapshot.tasks.map((t) => t.toJson()).toList(growable: false),
+      'activeIntervalTaskId':
+          hasValidAnchor ? snapshot.activeIntervalTaskId : null,
+      'activeIntervalStartMs':
+          hasValidAnchor ? snapshot.activeIntervalStartMs : null,
+      'snapshotRevision':
+          snapshot.snapshotRevision < 0 ? 0 : snapshot.snapshotRevision,
+    });
+
+    final revision = ++_writeRevision;
+    _saveChain = _saveChain.catchError((_) {}).then((_) async {
+      // Skip superseded snapshots so older writes can never overwrite newer state.
+      if (revision != _writeRevision) return;
+      await _prefs.setString(storageKey, encoded);
+    });
+    return _saveChain;
   }
 }
