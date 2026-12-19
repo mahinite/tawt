@@ -1665,4 +1665,59 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('TaskEditPage Save button state', () {
+    testWidgets('disables Save for empty or whitespace-only title and re-enables for valid title',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(
+            title: 'Original Task',
+            targetMinutes: 25,
+          );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Original Task'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TaskEditPage), findsOneWidget);
+
+      TextButton saveButton() => tester.widget<TextButton>(
+            find.widgetWithText(TextButton, 'Save'),
+          );
+      Text saveLabel() => tester.widget<Text>(find.text('Save'));
+
+      // Initially valid title enables Save
+      expect(saveButton().onPressed, isNotNull);
+      expect(saveLabel().style?.color, TawtColors.dark.pillActiveBackground);
+
+      final titleField = find.widgetWithText(TextField, 'Task name');
+
+      // Clearing title disables Save visually and interactively
+      await tester.enterText(titleField, '');
+      await tester.pump();
+      expect(saveButton().onPressed, isNull);
+      expect(saveLabel().style?.color, TawtColors.dark.textFaint);
+
+      // Whitespace-only title keeps Save disabled
+      await tester.enterText(titleField, '   ');
+      await tester.pump();
+      expect(saveButton().onPressed, isNull);
+      expect(saveLabel().style?.color, TawtColors.dark.textFaint);
+
+      // Entering a valid title re-enables Save and saves trimmed value
+      await tester.enterText(titleField, '  Updated Task  ');
+      await tester.pump();
+      expect(saveButton().onPressed, isNotNull);
+      expect(saveLabel().style?.color, TawtColors.dark.pillActiveBackground);
+
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TaskEditPage), findsNothing);
+      expect(container.read(tasksProvider).activeTask?.title, 'Updated Task');
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

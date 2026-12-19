@@ -20,6 +20,7 @@ class _TaskEditPageState extends ConsumerState<TaskEditPage> {
   late final TextEditingController _titleController;
   late final TextEditingController _minutesController;
   final FocusNode _minutesFocus = FocusNode();
+  late bool _canSave;
 
   @override
   void initState() {
@@ -28,10 +29,20 @@ class _TaskEditPageState extends ConsumerState<TaskEditPage> {
     _minutesController = TextEditingController(
       text: widget.task.targetMinutes.toString(),
     );
+    _canSave = _titleController.text.trim().isNotEmpty;
+    _titleController.addListener(_onTitleChanged);
+  }
+
+  void _onTitleChanged() {
+    final canSave = _titleController.text.trim().isNotEmpty;
+    if (canSave != _canSave) {
+      setState(() => _canSave = canSave);
+    }
   }
 
   @override
   void dispose() {
+    _titleController.removeListener(_onTitleChanged);
     _minutesFocus.dispose();
     _titleController.dispose();
     _minutesController.dispose();
@@ -81,16 +92,16 @@ class _TaskEditPageState extends ConsumerState<TaskEditPage> {
         ),
         actions: [
           TextButton(
-            onPressed: _titleController.text.trim().isEmpty ? null : _save,
+            onPressed: _canSave ? _save : null,
             child: Text(
               'Save',
               style: TextStyle(
                 fontFamily: 'Geist',
                 fontSize: 14,
                 fontWeight: FontWeight.w500,
-                color: _titleController.text.trim().isEmpty
-                    ? colors.textFaint
-                    : colors.pillActiveBackground,
+                color: _canSave
+                    ? colors.pillActiveBackground
+                    : colors.textFaint,
               ),
             ),
           ),
