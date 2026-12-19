@@ -8,6 +8,7 @@ class TaskItem extends StatelessWidget {
     super.key,
     required this.task,
     required this.isActive,
+    this.isDragging = false,
     required this.onEdit,
     required this.onComplete,
     required this.onDelete,
@@ -15,6 +16,7 @@ class TaskItem extends StatelessWidget {
 
   final Task task;
   final bool isActive;
+  final bool isDragging;
   final VoidCallback onEdit;
   final VoidCallback onComplete;
   final VoidCallback onDelete;
@@ -23,56 +25,73 @@ class TaskItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.tawtColors;
     final isCompleted = task.status == TaskStatus.completed;
+    final isElevated = isActive || isDragging;
+
+    final Color cardColor = isCompleted
+        ? colors.surfaceSubtle
+        : isElevated
+            ? colors.surfaceElevated
+            : colors.surface;
+    final Color cardBorder = isCompleted
+        ? colors.borderSubtle
+        : isElevated
+            ? colors.borderStrong
+            : colors.border;
+
+    final titleText = Text(
+      task.title,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontFamily: 'Geist',
+        fontSize: 15,
+        fontWeight: FontWeight.w500,
+        height: 1.3,
+        decoration: isCompleted ? TextDecoration.lineThrough : null,
+        color: isCompleted ? colors.textMuted : colors.textPrimary,
+      ),
+    );
 
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: isActive ? colors.surfaceActive : colors.surfaceSubtle,
+        color: cardColor,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: isActive ? colors.borderStrong : colors.border,
-        ),
+        border: Border.all(color: cardBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              // Drag handle
-              Padding(
-                padding: const EdgeInsets.only(right: 8, top: 2),
-                child: Icon(
-                  Icons.drag_indicator_rounded,
-                  size: 20,
-                  color: colors.textFaint,
+              if (!isCompleted)
+                Padding(
+                  padding: const EdgeInsets.only(right: 10),
+                  child: Icon(
+                    Icons.drag_indicator_rounded,
+                    size: 20,
+                    color: isElevated ? colors.textSecondary : colors.textMuted,
+                  ),
                 ),
-              ),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    InkWell(
-                      onTap: onEdit,
-                      borderRadius: BorderRadius.circular(8),
-                      child: Padding(
+                    if (isCompleted)
+                      Padding(
                         padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Text(
-                          task.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontFamily: 'Geist',
-                            fontSize: 15,
-                            fontWeight: FontWeight.w500,
-                            decoration:
-                                isCompleted ? TextDecoration.lineThrough : null,
-                            color:
-                                isCompleted ? colors.textMuted : colors.textPrimary,
-                          ),
+                        child: titleText,
+                      )
+                    else
+                      InkWell(
+                        onTap: onEdit,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2),
+                          child: titleText,
                         ),
                       ),
-                    ),
                     const SizedBox(height: 4),
                     Text(
                       '${task.completedMinutes} / ${task.targetMinutes} min',
@@ -86,6 +105,7 @@ class TaskItem extends StatelessWidget {
                   ],
                 ),
               ),
+              const SizedBox(width: 4),
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -107,6 +127,12 @@ class TaskItem extends StatelessWidget {
                       ),
                     ),
                   PopupMenuButton<String>(
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(40, 40),
+                      fixedSize: const Size(40, 40),
+                      padding: EdgeInsets.zero,
+                    ),
+                    padding: EdgeInsets.zero,
                     icon: Icon(
                       Icons.more_horiz_rounded,
                       size: 20,
@@ -148,9 +174,9 @@ class TaskItem extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           SizedBox(
-            height: 3,
+            height: 4,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(2),
               child: Stack(

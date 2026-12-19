@@ -15,63 +15,71 @@ class CompletedTasksTab extends ConsumerWidget {
     final completed = tasksState.completedTasks;
     final notifier = ref.read(tasksProvider.notifier);
 
-    return Column(
-      children: [
-        if (completed.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton.icon(
-                  onPressed: () => _showDeleteAllConfirmation(context, notifier),
-                  icon: Icon(
-                    Icons.delete_sweep_rounded,
-                    size: 18,
-                    color: colors.destructive,
-                  ),
-                  label: Text(
-                    'Delete All',
-                    style: TextStyle(
-                      fontFamily: 'Geist',
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w500,
-                      color: colors.destructive,
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: Column(
+          children: [
+            if (completed.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton.icon(
+                      onPressed: () =>
+                          _showDeleteAllConfirmation(context, notifier),
+                      icon: Icon(
+                        Icons.delete_sweep_rounded,
+                        size: 18,
+                        color: colors.destructive,
+                      ),
+                      label: Text(
+                        'Delete All',
+                        style: TextStyle(
+                          fontFamily: 'Geist',
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: colors.destructive,
+                        ),
+                      ),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
                     ),
-                  ),
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                  ),
+                  ],
                 ),
-              ],
+              ),
+            Expanded(
+              child: completed.isEmpty
+                  ? _emptyState(colors)
+                  : ListView.separated(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                      itemCount: completed.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 10),
+                      itemBuilder: (context, index) {
+                        final task = completed[index];
+                        return TaskItem(
+                          key: ValueKey(task.id),
+                          task: task,
+                          isActive: false,
+                          onEdit: () {},
+                          onComplete: () {},
+                          onDelete: () => notifier.deleteTask(task.id),
+                        );
+                      },
+                    ),
             ),
-          ),
-        Expanded(
-          child: completed.isEmpty
-              ? _emptyState(colors)
-              : ListView.builder(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: completed.length,
-                  itemBuilder: (context, index) {
-                    final task = completed[index];
-                    return TaskItem(
-                      key: ValueKey(task.id),
-                      task: task,
-                      isActive: false,
-                      onEdit: () {},
-                      onComplete: () {},
-                      onDelete: () => notifier.deleteTask(task.id),
-                    );
-                  },
-                ),
+          ],
         ),
-      ],
+      ),
     );
   }
 
@@ -87,7 +95,7 @@ class CompletedTasksTab extends ConsumerWidget {
               height: 56,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: colors.surfaceSubtle,
+                color: colors.surface,
                 border: Border.all(color: colors.border),
               ),
               child: Icon(

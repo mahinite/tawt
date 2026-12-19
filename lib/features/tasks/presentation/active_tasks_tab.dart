@@ -21,7 +21,9 @@ class ActiveTasksTab extends ConsumerStatefulWidget {
 class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
   late final TextEditingController _titleController;
   late final TextEditingController _minutesController;
+  final FocusNode _titleFocus = FocusNode();
   final FocusNode _minutesFocus = FocusNode();
+  bool _isQuickAddFocused = false;
 
   @override
   void initState() {
@@ -29,7 +31,16 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
     final tasksState = ref.read(tasksProvider);
     _titleController = TextEditingController(text: tasksState.draftTitle);
     _minutesController = TextEditingController(text: tasksState.draftMinutes);
+    _titleFocus.addListener(_onQuickAddFocusChange);
+    _minutesFocus.addListener(_onQuickAddFocusChange);
     _minutesFocus.addListener(_onMinutesFocusChange);
+  }
+
+  void _onQuickAddFocusChange() {
+    final hasFocus = _titleFocus.hasFocus || _minutesFocus.hasFocus;
+    if (hasFocus != _isQuickAddFocused && mounted) {
+      setState(() => _isQuickAddFocused = hasFocus);
+    }
   }
 
   void _onMinutesFocusChange() {
@@ -45,7 +56,10 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
 
   @override
   void dispose() {
+    _titleFocus.removeListener(_onQuickAddFocusChange);
+    _minutesFocus.removeListener(_onQuickAddFocusChange);
     _minutesFocus.removeListener(_onMinutesFocusChange);
+    _titleFocus.dispose();
     _minutesFocus.dispose();
     _titleController.dispose();
     _minutesController.dispose();
@@ -79,173 +93,203 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
     final pending = tasksState.pendingTasks;
     final notifier = ref.read(tasksProvider.notifier);
 
-    return Column(
-      children: [
-        // Quick-add form
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _titleController,
-                  onChanged: notifier.setDraftTitle,
-                  onSubmitted: (_) => _submit(),
-                  textInputAction: TextInputAction.next,
-                  style: TextStyle(
-                    fontFamily: 'Geist',
-                    fontSize: 14,
-                    color: colors.textPrimary,
-                  ),
-                  decoration: InputDecoration(
-                    hintText: 'What to focus on?',
-                    hintStyle: TextStyle(color: colors.textFaint),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 12,
-                    ),
-                    filled: true,
-                    fillColor: colors.surfaceSubtle,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: colors.border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: colors.border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: colors.borderStrong),
-                    ),
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: Column(
+          children: [
+            // Unified quick-add bar
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 140),
+                padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+                decoration: BoxDecoration(
+                  color: colors.surface,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: _isQuickAddFocused
+                        ? colors.borderStrong
+                        : colors.border,
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 72,
-                child: TextField(
-                  controller: _minutesController,
-                  focusNode: _minutesFocus,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [
-                    FilteringTextInputFormatter.digitsOnly,
-                  ],
-                  textAlign: TextAlign.center,
-                  onChanged: notifier.setDraftMinutes,
-                  onSubmitted: (_) => _submit(),
-                  style: TextStyle(
-                    fontFamily: 'Geist',
-                    fontSize: 14,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: colors.textPrimary,
-                  ),
-                  decoration: InputDecoration(
-                    suffixText: 'm',
-                    suffixStyle: TextStyle(
-                      fontFamily: 'Geist',
-                      fontSize: 13,
-                      color: colors.textMuted,
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 12,
-                    ),
-                    filled: true,
-                    fillColor: colors.surfaceSubtle,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: colors.border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: colors.border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: colors.borderStrong),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Tooltip(
-                message: 'Add task',
-                child: SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: Material(
-                    color: _titleController.text.trim().isEmpty
-                        ? colors.surfaceActive
-                        : colors.pillActiveBackground,
-                    borderRadius: BorderRadius.circular(12),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: _titleController.text.trim().isEmpty ? null : _submit,
-                      child: Icon(
-                        Icons.add_rounded,
-                        size: 22,
-                        color: _titleController.text.trim().isEmpty
-                            ? colors.textFaint
-                            : colors.pillActiveText,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _titleController,
+                        focusNode: _titleFocus,
+                        onChanged: notifier.setDraftTitle,
+                        onSubmitted: (_) => _submit(),
+                        textInputAction: TextInputAction.next,
+                        style: TextStyle(
+                          fontFamily: 'Geist',
+                          fontSize: 14,
+                          color: colors.textPrimary,
+                        ),
+                        decoration: InputDecoration(
+                          hintText: 'What to focus on?',
+                          hintStyle: TextStyle(color: colors.textFaint),
+                          isDense: true,
+                          filled: false,
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 10,
+                          ),
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                        ),
                       ),
                     ),
-                  ),
+                    Container(
+                      width: 1,
+                      height: 22,
+                      margin: const EdgeInsets.symmetric(horizontal: 8),
+                      color: colors.borderSubtle,
+                    ),
+                    SizedBox(
+                      width: 54,
+                      child: TextField(
+                        controller: _minutesController,
+                        focusNode: _minutesFocus,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        textAlign: TextAlign.center,
+                        onChanged: notifier.setDraftMinutes,
+                        onSubmitted: (_) => _submit(),
+                        style: TextStyle(
+                          fontFamily: 'Geist',
+                          fontSize: 14,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: colors.textPrimary,
+                        ),
+                        decoration: InputDecoration(
+                          suffixText: 'm',
+                          suffixStyle: TextStyle(
+                            fontFamily: 'Geist',
+                            fontSize: 13,
+                            color: colors.textMuted,
+                          ),
+                          isDense: true,
+                          filled: false,
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 10,
+                          ),
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: 'Add task',
+                      child: SizedBox(
+                        width: 42,
+                        height: 42,
+                        child: Material(
+                          color: _titleController.text.trim().isEmpty
+                              ? colors.surfaceActive
+                              : colors.pillActiveBackground,
+                          borderRadius: BorderRadius.circular(12),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: _titleController.text.trim().isEmpty
+                                ? null
+                                : _submit,
+                            child: Icon(
+                              Icons.add_rounded,
+                              size: 22,
+                              color: _titleController.text.trim().isEmpty
+                                  ? colors.textFaint
+                                  : colors.pillActiveText,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-        ),
+            ),
 
-        // Task list
-        Expanded(
-          child: pending.isEmpty
-              ? _emptyState(colors)
-              : ReorderableListView.builder(
-                  padding: const EdgeInsets.all(16),
-                  buildDefaultDragHandles: false,
-                  proxyDecorator: (child, index, animation) {
-                    return AnimatedBuilder(
-                      animation: animation,
-                      builder: (context, child) {
-                        final animValue =
-                            Curves.easeInOut.transform(animation.value);
-                        final elevation = lerpDouble(0, 4, animValue)!;
-                        final proxyColors = context.tawtColors;
-                        return Material(
-                          color: proxyColors.background,
-                          surfaceTintColor: Colors.transparent,
-                          shadowColor: proxyColors.scrim,
-                          elevation: elevation,
-                          borderRadius: BorderRadius.circular(16),
-                          clipBehavior: Clip.antiAlias,
-                          child: child,
+            // Task list
+            Expanded(
+              child: pending.isEmpty
+                  ? _emptyState(colors)
+                  : ReorderableListView.builder(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                      buildDefaultDragHandles: false,
+                      proxyDecorator: (child, index, animation) {
+                        final hasTask = index >= 0 && index < pending.length;
+                        final isLast = index == pending.length - 1;
+                        final bottomGap = hasTask && !isLast ? 10.0 : 0.0;
+                        return AnimatedBuilder(
+                          animation: animation,
+                          builder: (context, _) {
+                            final animValue =
+                                Curves.easeInOut.transform(animation.value);
+                            final scale = lerpDouble(1.0, 1.02, animValue)!;
+                            final elevation = lerpDouble(0.0, 6.0, animValue)!;
+                            final proxyColors = context.tawtColors;
+                            return Padding(
+                              padding: EdgeInsets.only(bottom: bottomGap),
+                              child: Transform.scale(
+                                scale: scale,
+                                child: Material(
+                                  color: proxyColors.surfaceElevated,
+                                  surfaceTintColor: Colors.transparent,
+                                  shadowColor: proxyColors.scrim,
+                                  elevation: elevation,
+                                  borderRadius: BorderRadius.circular(16),
+                                  clipBehavior: Clip.antiAlias,
+                                  child: hasTask
+                                      ? TaskItem(
+                                          task: pending[index],
+                                          isActive: pending[index].id ==
+                                              tasksState.activeTask?.id,
+                                          isDragging: true,
+                                          onEdit: () {},
+                                          onComplete: () {},
+                                          onDelete: () {},
+                                        )
+                                      : child,
+                                ),
+                              ),
+                            );
+                          },
                         );
                       },
-                      child: child,
-                    );
-                  },
-                  itemCount: pending.length,
-                  onReorderItem: (oldIndex, newIndex) {
-                    notifier.reorderTasks(oldIndex, newIndex);
-                  },
-                  itemBuilder: (context, index) {
-                    final task = pending[index];
-                    return ReorderableDelayedDragStartListener(
-                      key: ValueKey(task.id),
-                      index: index,
-                      child: TaskItem(
-                        task: task,
-                        isActive: task.id == tasksState.activeTask?.id,
-                        onEdit: () => _openEditPage(task),
-                        onComplete: () => notifier.completeTask(task.id),
-                        onDelete: () => notifier.deleteTask(task.id),
-                      ),
-                    );
-                  },
-                ),
+                      itemCount: pending.length,
+                      onReorderItem: (oldIndex, newIndex) {
+                        notifier.reorderTasks(oldIndex, newIndex);
+                      },
+                      itemBuilder: (context, index) {
+                        final task = pending[index];
+                        final isLast = index == pending.length - 1;
+                        return ReorderableDelayedDragStartListener(
+                          key: ValueKey(task.id),
+                          index: index,
+                          child: Padding(
+                            padding: EdgeInsets.only(bottom: isLast ? 0 : 10),
+                            child: TaskItem(
+                              task: task,
+                              isActive: task.id == tasksState.activeTask?.id,
+                              onEdit: () => _openEditPage(task),
+                              onComplete: () => notifier.completeTask(task.id),
+                              onDelete: () => notifier.deleteTask(task.id),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
         ),
-      ],
+      ),
     );
   }
 
@@ -261,7 +305,7 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
               height: 56,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: colors.surfaceSubtle,
+                color: colors.surface,
                 border: Border.all(color: colors.border),
               ),
               child: Icon(

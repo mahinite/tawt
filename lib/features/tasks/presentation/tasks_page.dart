@@ -39,6 +39,7 @@ class _TasksPageState extends ConsumerState<TasksPage>
           'Tasks',
           style: TextStyle(
             fontFamily: 'Geist',
+            fontSize: 20,
             fontWeight: FontWeight.w500,
             color: colors.textPrimary,
           ),
@@ -51,7 +52,15 @@ class _TasksPageState extends ConsumerState<TasksPage>
         ),
         bottom: TabBar(
           controller: _tabController,
-          indicatorColor: colors.pillActiveBackground,
+          dividerColor: colors.borderSubtle,
+          indicator: UnderlineTabIndicator(
+            borderSide: BorderSide(
+              color: colors.pillActiveBackground,
+              width: 2.5,
+            ),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(2)),
+          ),
+          indicatorSize: TabBarIndicatorSize.tab,
           labelColor: colors.textPrimary,
           unselectedLabelColor: colors.textMuted,
           labelStyle: const TextStyle(

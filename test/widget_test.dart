@@ -1265,7 +1265,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('drag proxy preserves rounded clipping and theme background without rectangular surface across themes and orientations',
+    testWidgets('drag proxy preserves rounded clipping, 1.02x scale, and elevated card styling across themes and orientations',
         (tester) async {
       final configs = [
         (themeId: TawtTheme.darkId, colors: TawtColors.dark, size: const Size(390, 844)),
@@ -1289,7 +1289,7 @@ void main() {
 
         final cardFinder = find
             .ancestor(
-              of: find.text('Task 0'),
+              of: find.text('Task 1'),
               matching: find.byType(TaskItem),
             )
             .first;
@@ -1303,16 +1303,42 @@ void main() {
         expect(proxyMaterialFinder, findsOneWidget,
             reason: 'Expected custom rounded proxy Material during drag for $config');
         final proxyMaterial = tester.widget<Material>(proxyMaterialFinder);
-        expect(proxyMaterial.color, config.colors.background);
+        expect(proxyMaterial.color, config.colors.surfaceElevated);
         expect(proxyMaterial.shadowColor, config.colors.scrim);
         expect(proxyMaterial.surfaceTintColor, Colors.transparent);
         expect(proxyMaterial.borderRadius, BorderRadius.circular(16));
         expect(proxyMaterial.clipBehavior, Clip.antiAlias);
         expect(proxyMaterial.elevation, greaterThan(0));
-        expect(proxyMaterial.elevation, lessThanOrEqualTo(4));
-        expect(
+        expect(proxyMaterial.elevation, lessThanOrEqualTo(6));
+
+        final scaleTransform = tester.widget<Transform>(
+          find
+              .ancestor(
+                of: proxyMaterialFinder,
+                matching: find.byType(Transform),
+              )
+              .first,
+        );
+        expect(scaleTransform.transform.getMaxScaleOnAxis(), closeTo(1.02, 0.005));
+
+        final proxyTaskItem = tester.widget<TaskItem>(
           find.descendant(of: proxyMaterialFinder, matching: find.byType(TaskItem)),
-          findsOneWidget,
+        );
+        expect(proxyTaskItem.isDragging, isTrue);
+
+        final proxyCardBox = tester.widget<Container>(
+          find
+              .descendant(
+                of: proxyMaterialFinder,
+                matching: find.byType(Container),
+              )
+              .first,
+        );
+        final proxyDecoration = proxyCardBox.decoration! as BoxDecoration;
+        expect(proxyDecoration.color, config.colors.surfaceElevated);
+        expect(
+          proxyDecoration.border,
+          Border.all(color: config.colors.borderStrong),
         );
 
         await gesture.up();
@@ -1320,6 +1346,116 @@ void main() {
 
         expect(proxyMaterialFinder, findsNothing,
             reason: 'Proxy Material should be removed after drop for $config');
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      }
+    });
+
+    testWidgets('task cards distinguish active, normal, and completed states and hide completed drag/edit affordances',
+        (tester) async {
+      for (final theme in [
+        (id: TawtTheme.darkId, colors: TawtColors.dark),
+        (id: TawtTheme.lightId, colors: TawtColors.light),
+      ]) {
+        final container = await _pumpTawtApp(tester, size: const Size(412, 915));
+        container.read(settingsProvider.notifier).updateSettings(themeId: theme.id);
+        container.read(tasksProvider.notifier).addTask(title: 'Done Task', targetMinutes: 25);
+        final doneId = container.read(tasksProvider).pendingTasks.first.id;
+        container.read(tasksProvider.notifier).completeTask(doneId);
+        container.read(tasksProvider.notifier).addTask(title: 'Active Task', targetMinutes: 25);
+        container.read(tasksProvider.notifier).addTask(title: 'Queued Task', targetMinutes: 15);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('current-task-button')));
+        await tester.pumpAndSettle();
+
+        BoxDecoration decorationForTitle(String title) {
+          final card = find
+              .ancestor(of: find.text(title), matching: find.byType(TaskItem))
+              .first;
+          final containerWidget = tester.widget<Container>(
+            find.descendant(of: card, matching: find.byType(Container)).first,
+          );
+          return containerWidget.decoration! as BoxDecoration;
+        }
+
+        final activeDec = decorationForTitle('Active Task');
+        expect(activeDec.color, theme.colors.surfaceElevated);
+        expect(activeDec.border, Border.all(color: theme.colors.borderStrong));
+
+        final queuedDec = decorationForTitle('Queued Task');
+        expect(queuedDec.color, theme.colors.surface);
+        expect(queuedDec.border, Border.all(color: theme.colors.border));
+
+        expect(find.byIcon(Icons.drag_indicator_rounded), findsNWidgets(2));
+
+        // Switch to Completed tab
+        await tester.tap(find.text('Completed'));
+        await tester.pumpAndSettle();
+
+        final completedDec = decorationForTitle('Done Task');
+        expect(completedDec.color, theme.colors.surfaceSubtle);
+        expect(completedDec.border, Border.all(color: theme.colors.borderSubtle));
+
+        expect(
+          find.descendant(
+            of: find.ancestor(of: find.text('Done Task'), matching: find.byType(TaskItem)).first,
+            matching: find.byIcon(Icons.drag_indicator_rounded),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.ancestor(of: find.text('Done Task'), matching: find.byType(InkWell)),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      }
+    });
+
+    testWidgets('tasks page quick-add bar and cards fit without overflow and cap width at 680dp across viewports',
+        (tester) async {
+      const viewports = [
+        Size(320, 568), // SM-J07 compact
+        Size(412, 915), // Nothing Phone 3a
+        Size(800, 400), // landscape phone
+        Size(1024, 768), // tablet / desktop
+      ];
+
+      for (final size in viewports) {
+        final container = await _pumpTawtApp(tester, size: size);
+        container.read(tasksProvider.notifier).addTask(
+              title: 'A very long task title that should wrap cleanly without overflowing any card boundary',
+              targetMinutes: 45,
+            );
+        container.read(tasksProvider.notifier).addTask(title: 'Second task', targetMinutes: 20);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('current-task-button')));
+        await tester.pumpAndSettle();
+
+        final cardSize = tester.getSize(find.byType(TaskItem).first);
+        if (size.width >= 680) {
+          expect(cardSize.width, lessThanOrEqualTo(680));
+        }
+
+        // Verify quick-add focus & submission still works
+        await tester.enterText(
+          find.widgetWithText(TextField, 'What to focus on?'),
+          'Quick added task',
+        );
+        await tester.pump();
+        await tester.tap(find.byTooltip('Add task'));
+        await tester.pumpAndSettle();
+
+        expect(
+          container.read(tasksProvider).pendingTasks.map((t) => t.title),
+          contains('Quick added task'),
+        );
         expect(tester.takeException(), isNull);
 
         await tester.pumpWidget(const SizedBox.shrink());
