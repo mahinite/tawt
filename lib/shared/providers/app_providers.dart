@@ -6,6 +6,7 @@ import '../../features/settings/presentation/settings_notifier.dart';
 import '../../features/tasks/data/task_repository_impl.dart';
 import '../../features/tasks/domain/task_repository.dart';
 import '../../features/timer/data/timer_repository.dart';
+import '../recovery/app_state_store.dart';
 import '../recovery/recovery_checkpoint.dart';
 import '../services/clock.dart';
 import '../services/notification_service.dart';
@@ -46,6 +47,14 @@ final recoveryCheckpointRepositoryProvider =
   return SharedPrefsRecoveryCheckpointRepository(
     ref.watch(sharedPreferencesProvider),
   );
+});
+
+final keyValueStorageBackendProvider = Provider<KeyValueStorageBackend>((ref) {
+  return SharedPrefsKeyValueBackend(ref.watch(sharedPreferencesProvider));
+});
+
+final appStateStoreProvider = Provider<AppStateStore>((ref) {
+  return SharedPrefsAppStateStore(ref.watch(keyValueStorageBackendProvider));
 });
 
 final checkpointCommitterProvider = Provider<CheckpointCommitter>((ref) {
