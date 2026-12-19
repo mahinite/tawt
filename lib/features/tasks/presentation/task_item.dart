@@ -12,6 +12,7 @@ class TaskItem extends StatelessWidget {
     required this.onEdit,
     required this.onComplete,
     required this.onDelete,
+    this.onMenuOpened,
   });
 
   final Task task;
@@ -20,6 +21,7 @@ class TaskItem extends StatelessWidget {
   final VoidCallback onEdit;
   final VoidCallback onComplete;
   final VoidCallback onDelete;
+  final VoidCallback? onMenuOpened;
 
   @override
   Widget build(BuildContext context) {
@@ -144,6 +146,7 @@ class TaskItem extends StatelessWidget {
                       borderRadius: BorderRadius.circular(12),
                       side: BorderSide(color: colors.border),
                     ),
+                    onOpened: onMenuOpened,
                     onSelected: (value) {
                       switch (value) {
                         case 'edit':

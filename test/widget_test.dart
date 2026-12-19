@@ -1948,4 +1948,199 @@ void main() {
       }
     });
   });
+
+  group('ActiveTasksTab quick-add focus & task menu', () {
+    FocusNode quickAddTitleFocus(WidgetTester tester) => tester
+        .widget<TextField>(
+          find.widgetWithText(TextField, 'What to focus on?'),
+        )
+        .focusNode!;
+
+    FocusNode quickAddMinutesFocus(WidgetTester tester) => tester
+        .widget<TextField>(
+          find.byWidgetPredicate(
+            (w) => w is TextField && w.decoration?.suffixText == 'm',
+          ),
+        )
+        .focusNode!;
+
+    Future<ProviderContainer> openTasksWithOneTask(
+      WidgetTester tester, {
+      String title = 'Task to manage',
+    }) async {
+      final container = await _pumpTawtApp(tester);
+      container.read(tasksProvider.notifier).addTask(
+            title: title,
+            targetMinutes: 25,
+          );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+      return container;
+    }
+
+    testWidgets('previously focused title field stays unfocused after opening and canceling task menu',
+        (tester) async {
+      await openTasksWithOneTask(tester);
+      final titleFocus = quickAddTitleFocus(tester);
+      final minutesFocus = quickAddMinutesFocus(tester);
+
+      // Focus title field, then simulate Android Back dismissing IME without unfocusing node
+      await tester.tap(find.widgetWithText(TextField, 'What to focus on?'));
+      await tester.pumpAndSettle();
+      expect(titleFocus.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      tester.testTextInput.hide();
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(titleFocus.hasFocus, isTrue);
+
+      // Open overflow menu and cancel by tapping outside
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Delete'), findsOneWidget);
+      expect(titleFocus.hasFocus, isFalse);
+      expect(minutesFocus.hasFocus, isFalse);
+
+      await tester.tapAt(const Offset(200, 20));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Delete'), findsNothing);
+      expect(titleFocus.hasFocus, isFalse);
+      expect(minutesFocus.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('previously focused title field stays unfocused after deleting task and Undo still works',
+        (tester) async {
+      final container = await openTasksWithOneTask(tester, title: 'Delete me');
+      final titleFocus = quickAddTitleFocus(tester);
+      final minutesFocus = quickAddMinutesFocus(tester);
+
+      await tester.tap(find.widgetWithText(TextField, 'What to focus on?'));
+      await tester.pumpAndSettle();
+      expect(titleFocus.hasFocus, isTrue);
+
+      tester.testTextInput.hide();
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(titleFocus.hasFocus, isTrue);
+
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(container.read(tasksProvider).pendingTasks, isEmpty);
+      expect(find.text('Task deleted'), findsOneWidget);
+      expect(titleFocus.hasFocus, isFalse);
+      expect(minutesFocus.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      // Undo restores task without stealing focus to quick-add fields
+      await tester.tap(find.text('Undo'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(
+        container.read(tasksProvider).pendingTasks.map((t) => t.title).toList(),
+        ['Delete me'],
+      );
+      expect(titleFocus.hasFocus, isFalse);
+      expect(minutesFocus.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('previously focused duration field stays unfocused after opening and canceling task menu',
+        (tester) async {
+      await openTasksWithOneTask(tester);
+      final titleFocus = quickAddTitleFocus(tester);
+      final minutesFocus = quickAddMinutesFocus(tester);
+      final minutesField = find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.suffixText == 'm',
+      );
+
+      await tester.tap(minutesField);
+      await tester.pumpAndSettle();
+      expect(minutesFocus.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      tester.testTextInput.hide();
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(minutesFocus.hasFocus, isTrue);
+
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Delete'), findsOneWidget);
+
+      await tester.tapAt(const Offset(200, 20));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Delete'), findsNothing);
+      expect(titleFocus.hasFocus, isFalse);
+      expect(minutesFocus.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('never-focused quick-add fields remain unfocused when deleting a task via overflow menu',
+        (tester) async {
+      final container = await openTasksWithOneTask(tester, title: 'Fresh delete');
+      final titleFocus = quickAddTitleFocus(tester);
+      final minutesFocus = quickAddMinutesFocus(tester);
+
+      expect(titleFocus.hasFocus, isFalse);
+      expect(minutesFocus.hasFocus, isFalse);
+
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(container.read(tasksProvider).pendingTasks, isEmpty);
+      expect(find.text('Task deleted'), findsOneWidget);
+      expect(titleFocus.hasFocus, isFalse);
+      expect(minutesFocus.hasFocus, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('rapid consecutive quick-add keeps title field focused across submissions',
+        (tester) async {
+      final container = await _pumpTawtApp(tester);
+      await tester.tap(find.byKey(const Key('current-task-button')));
+      await tester.pumpAndSettle();
+
+      final titleFocus = quickAddTitleFocus(tester);
+      await tester.tap(find.widgetWithText(TextField, 'What to focus on?'));
+      await tester.pumpAndSettle();
+      expect(titleFocus.hasFocus, isTrue);
+
+      tester.testTextInput.enterText('First rapid task');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Add task'));
+      await tester.pumpAndSettle();
+
+      expect(titleFocus.hasFocus, isTrue);
+
+      // Type directly into existing active input connection without re-tapping
+      tester.testTextInput.enterText('Second rapid task');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Add task'));
+      await tester.pumpAndSettle();
+
+      expect(
+        container.read(tasksProvider).pendingTasks.map((t) => t.title).toList(),
+        ['First rapid task', 'Second rapid task'],
+      );
+      expect(titleFocus.hasFocus, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

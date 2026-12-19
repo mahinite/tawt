@@ -66,6 +66,11 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
     super.dispose();
   }
 
+  void _unfocusQuickAdd() {
+    _titleFocus.unfocus();
+    _minutesFocus.unfocus();
+  }
+
   void _submit() {
     final title = _titleController.text.trim();
     if (title.isEmpty) return;
@@ -281,6 +286,7 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
                               onEdit: () => _openEditPage(task),
                               onComplete: () => notifier.completeTask(task.id),
                               onDelete: () => notifier.deleteTask(task.id),
+                              onMenuOpened: _unfocusQuickAdd,
                             ),
                           ),
                         );
