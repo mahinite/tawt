@@ -1720,4 +1720,232 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('Keyboard inset stability', () {
+    Rect rectOf(WidgetTester tester, Finder finder) {
+      final box = tester.renderObject<RenderBox>(finder);
+      return MatrixUtils.transformRect(
+        box.getTransformTo(null),
+        Offset.zero & box.size,
+      );
+    }
+
+    Finder timerTextFinder() {
+      return find.byWidgetPredicate((widget) {
+        return widget is Text &&
+            widget.data?.contains(':') == true &&
+            widget.style?.fontFamily == 'Sora';
+      });
+    }
+
+    testWidgets('SettingsPage applies bottom keyboard inset once in portrait and keeps fields scrollable',
+        (tester) async {
+      const size = Size(390, 844);
+      const viewPadding = FakeViewPadding(top: 44, bottom: 24);
+      const keyboardHeight = 300.0;
+
+      await _pumpTawtApp(tester, size: size, viewPadding: viewPadding);
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+
+      final scrollFinder = find.descendant(
+        of: find.byType(SettingsPage),
+        matching: find.byType(SingleChildScrollView),
+      );
+      final appBarFinder = find.descendant(
+        of: find.byType(SettingsPage),
+        matching: find.byType(AppBar),
+      );
+
+      final closedScrollRect = rectOf(tester, scrollFinder);
+      final appBarBottom = rectOf(tester, appBarFinder).bottom;
+      expect(closedScrollRect.bottom, closeTo(size.height - viewPadding.bottom, 0.5));
+      expect(closedScrollRect.top, closeTo(appBarBottom, 0.5));
+
+      // Open keyboard (mirror real engine: viewInsets absorbs bottom system-bar padding)
+      tester.view.viewInsets = const FakeViewPadding(bottom: keyboardHeight);
+      tester.view.padding = const FakeViewPadding(top: 44);
+      await tester.pumpAndSettle();
+
+      final openScrollRect = rectOf(tester, scrollFinder);
+      final expectedOpenBottom = size.height - keyboardHeight;
+
+      // Single inset subtraction only (double inset would put bottom at 244 instead of 544)
+      expect(openScrollRect.bottom, closeTo(expectedOpenBottom, 0.5));
+      expect(
+        closedScrollRect.bottom - openScrollRect.bottom,
+        closeTo(keyboardHeight - viewPadding.bottom, 0.5),
+      );
+      expect(openScrollRect.height, closeTo(expectedOpenBottom - appBarBottom, 0.5));
+
+      // Top fields and bottom footer remain accessible and scrollable
+      final scrollableState = tester.state<ScrollableState>(
+        find.descendant(
+          of: scrollFinder,
+          matching: find.byWidgetPredicate(
+            (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+          ),
+        ),
+      );
+      expect(scrollableState.position.maxScrollExtent, greaterThan(0));
+
+      final workField = find.byType(TextField).first;
+      await tester.ensureVisible(workField);
+      await tester.pumpAndSettle();
+      final workRect = rectOf(tester, workField);
+      expect(workRect.top, greaterThanOrEqualTo(openScrollRect.top - 0.5));
+      expect(workRect.bottom, lessThanOrEqualTo(openScrollRect.bottom + 0.5));
+
+      final intervalField = find.byType(TextField).last;
+      await tester.ensureVisible(intervalField);
+      await tester.pumpAndSettle();
+      final intervalRect = rectOf(tester, intervalField);
+      expect(intervalRect.top, greaterThanOrEqualTo(openScrollRect.top - 0.5));
+      expect(intervalRect.bottom, lessThanOrEqualTo(openScrollRect.bottom + 0.5));
+
+      final footerFinder = find.text('Send Feedback');
+      await tester.ensureVisible(footerFinder);
+      await tester.pumpAndSettle();
+      final footerRect = rectOf(tester, footerFinder);
+      expect(scrollableState.position.pixels, greaterThan(0));
+      expect(footerRect.top, greaterThanOrEqualTo(openScrollRect.top - 0.5));
+      expect(footerRect.bottom, lessThanOrEqualTo(openScrollRect.bottom + 0.5));
+
+      // Closing keyboard restores closed viewport height cleanly
+      tester.view.viewInsets = FakeViewPadding.zero;
+      tester.view.padding = viewPadding;
+      await tester.pumpAndSettle();
+      expect(rectOf(tester, scrollFinder).bottom, closeTo(closedScrollRect.bottom, 0.5));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('SettingsPage applies bottom keyboard inset once in landscape and keeps fields scrollable',
+        (tester) async {
+      const size = Size(800, 400);
+      const viewPadding = FakeViewPadding(left: 48, bottom: 16);
+      const keyboardHeight = 180.0;
+
+      await _pumpTawtApp(tester, size: size, viewPadding: viewPadding);
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+
+      final scrollFinder = find.descendant(
+        of: find.byType(SettingsPage),
+        matching: find.byType(SingleChildScrollView),
+      );
+      final appBarFinder = find.descendant(
+        of: find.byType(SettingsPage),
+        matching: find.byType(AppBar),
+      );
+
+      final closedScrollRect = rectOf(tester, scrollFinder);
+      final appBarBottom = rectOf(tester, appBarFinder).bottom;
+      expect(closedScrollRect.left, closeTo(viewPadding.left, 0.5));
+      expect(closedScrollRect.bottom, closeTo(size.height - viewPadding.bottom, 0.5));
+
+      // Open keyboard (mirror real engine: viewInsets absorbs bottom system-bar padding)
+      tester.view.viewInsets = const FakeViewPadding(bottom: keyboardHeight);
+      tester.view.padding = const FakeViewPadding(left: 48);
+      await tester.pumpAndSettle();
+
+      final openScrollRect = rectOf(tester, scrollFinder);
+      final expectedOpenBottom = size.height - keyboardHeight;
+
+      // Single inset subtraction only (double inset would collapse viewport height to ~0)
+      expect(openScrollRect.left, closeTo(viewPadding.left, 0.5));
+      expect(openScrollRect.bottom, closeTo(expectedOpenBottom, 0.5));
+      expect(
+        closedScrollRect.bottom - openScrollRect.bottom,
+        closeTo(keyboardHeight - viewPadding.bottom, 0.5),
+      );
+      expect(openScrollRect.height, closeTo(expectedOpenBottom - appBarBottom, 0.5));
+
+      // Fields remain reachable by scrolling
+      final scrollableState = tester.state<ScrollableState>(
+        find.descendant(
+          of: scrollFinder,
+          matching: find.byWidgetPredicate(
+            (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+          ),
+        ),
+      );
+      expect(scrollableState.position.maxScrollExtent, greaterThan(0));
+
+      final intervalField = find.byType(TextField).last;
+      await tester.ensureVisible(intervalField);
+      await tester.pumpAndSettle();
+      final intervalRect = rectOf(tester, intervalField);
+      expect(scrollableState.position.pixels, greaterThan(0));
+      expect(intervalRect.top, greaterThanOrEqualTo(openScrollRect.top - 0.5));
+      expect(intervalRect.bottom, lessThanOrEqualTo(openScrollRect.bottom + 0.5));
+
+      // Closing keyboard restores closed viewport height cleanly
+      tester.view.viewInsets = FakeViewPadding.zero;
+      tester.view.padding = viewPadding;
+      await tester.pumpAndSettle();
+      expect(rectOf(tester, scrollFinder).bottom, closeTo(closedScrollRect.bottom, 0.5));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('FocusScreen preserves layout geometry across viewInsets changes in portrait and landscape',
+        (tester) async {
+      const scenarios = <({Size size, double keyboardHeight, bool expectLandscape})>[
+        // Portrait 360x640 with 300dp keyboard would flip 640-300=340 < 360 if resized
+        (size: Size(360, 640), keyboardHeight: 300.0, expectLandscape: false),
+        // Landscape 800x400 with 200dp keyboard would compress rail/timer if resized
+        (size: Size(800, 400), keyboardHeight: 200.0, expectLandscape: true),
+      ];
+
+      for (final scenario in scenarios) {
+        await _pumpTawtApp(tester, size: scenario.size);
+
+        final scaffold = tester.widget<Scaffold>(
+          find.descendant(
+            of: find.byType(FocusScreen),
+            matching: find.byType(Scaffold),
+          ),
+        );
+        expect(scaffold.resizeToAvoidBottomInset, isFalse);
+
+        final controlsFinder = scenario.expectLandscape
+            ? find.byType(VerticalTimerControls)
+            : find.byType(TimerControls);
+        final modeFinder = scenario.expectLandscape
+            ? find.byWidgetPredicate((w) => w is PopupMenuButton<TimerMode>)
+            : find.text('Pomodoro');
+        final timerFinder = timerTextFinder();
+        final cycleFinder = find.textContaining('Cycles:');
+        final taskFinder = find.byKey(const Key('current-task-button'));
+        final settingsFinder = find.byTooltip('Settings');
+
+        final baselineTimer = rectOf(tester, timerFinder);
+        final baselineControls = rectOf(tester, controlsFinder);
+        final baselineMode = rectOf(tester, modeFinder);
+        final baselineCycle = rectOf(tester, cycleFinder);
+        final baselineTask = rectOf(tester, taskFinder);
+        final baselineSettings = rectOf(tester, settingsFinder);
+
+        void expectMatchesBaseline(String phase) {
+          final reason = '${scenario.size} ($phase)';
+          expect(rectOf(tester, timerFinder), baselineTimer, reason: 'timer at $reason');
+          expect(rectOf(tester, controlsFinder), baselineControls, reason: 'controls at $reason');
+          expect(rectOf(tester, modeFinder), baselineMode, reason: 'mode at $reason');
+          expect(rectOf(tester, cycleFinder), baselineCycle, reason: 'cycle at $reason');
+          expect(rectOf(tester, taskFinder), baselineTask, reason: 'task at $reason');
+          expect(rectOf(tester, settingsFinder), baselineSettings, reason: 'settings at $reason');
+          expect(tester.takeException(), isNull, reason: 'no overflow at $reason');
+        }
+
+        // Keyboard opens
+        tester.view.viewInsets = FakeViewPadding(bottom: scenario.keyboardHeight);
+        await tester.pumpAndSettle();
+        expectMatchesBaseline('keyboard open');
+
+        // Keyboard closes
+        tester.view.viewInsets = FakeViewPadding.zero;
+        await tester.pumpAndSettle();
+        expectMatchesBaseline('keyboard closed');
+      }
+    });
+  });
 }

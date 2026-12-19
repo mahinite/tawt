@@ -43,6 +43,7 @@ class FocusScreen extends ConsumerWidget {
         autofocus: true,
         child: Scaffold(
           backgroundColor: colors.background,
+          resizeToAvoidBottomInset: false,
           body: SafeArea(
             child: LayoutBuilder(
               builder: (context, constraints) {
