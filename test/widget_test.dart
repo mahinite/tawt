@@ -1264,6 +1264,68 @@ void main() {
       expect(find.textContaining('Task 1'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('drag proxy preserves rounded clipping and theme background without rectangular surface across themes and orientations',
+        (tester) async {
+      final configs = [
+        (themeId: TawtTheme.darkId, colors: TawtColors.dark, size: const Size(390, 844)),
+        (themeId: TawtTheme.lightId, colors: TawtColors.light, size: const Size(390, 844)),
+        (themeId: TawtTheme.darkId, colors: TawtColors.dark, size: const Size(800, 400)),
+        (themeId: TawtTheme.lightId, colors: TawtColors.light, size: const Size(800, 400)),
+      ];
+
+      final proxyMaterialFinder = find.byWidgetPredicate(
+        (widget) =>
+            widget is Material &&
+            widget.borderRadius == BorderRadius.circular(16) &&
+            widget.clipBehavior == Clip.antiAlias &&
+            widget.surfaceTintColor == Colors.transparent,
+      );
+
+      for (final config in configs) {
+        final container = await _pumpTawtApp(tester, size: config.size);
+        container.read(settingsProvider.notifier).updateSettings(themeId: config.themeId);
+        await seedAndOpenTasks(tester, container, 4);
+
+        final cardFinder = find
+            .ancestor(
+              of: find.text('Task 0'),
+              matching: find.byType(TaskItem),
+            )
+            .first;
+        final gesture = await tester.startGesture(tester.getCenter(cardFinder));
+        await tester.pump();
+        await tester.pump(kLongPressTimeout + const Duration(milliseconds: 100));
+        await tester.pump();
+        await gesture.moveBy(const Offset(0, 40));
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(proxyMaterialFinder, findsOneWidget,
+            reason: 'Expected custom rounded proxy Material during drag for $config');
+        final proxyMaterial = tester.widget<Material>(proxyMaterialFinder);
+        expect(proxyMaterial.color, config.colors.background);
+        expect(proxyMaterial.shadowColor, config.colors.scrim);
+        expect(proxyMaterial.surfaceTintColor, Colors.transparent);
+        expect(proxyMaterial.borderRadius, BorderRadius.circular(16));
+        expect(proxyMaterial.clipBehavior, Clip.antiAlias);
+        expect(proxyMaterial.elevation, greaterThan(0));
+        expect(proxyMaterial.elevation, lessThanOrEqualTo(4));
+        expect(
+          find.descendant(of: proxyMaterialFinder, matching: find.byType(TaskItem)),
+          findsOneWidget,
+        );
+
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(proxyMaterialFinder, findsNothing,
+            reason: 'Proxy Material should be removed after drop for $config');
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      }
+    });
   });
 
   group('Undo snackbar cross-navigation lifecycle', () {

@@ -1,3 +1,5 @@
+import 'dart:ui' show lerpDouble;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -202,6 +204,27 @@ class _ActiveTasksTabState extends ConsumerState<ActiveTasksTab> {
               : ReorderableListView.builder(
                   padding: const EdgeInsets.all(16),
                   buildDefaultDragHandles: false,
+                  proxyDecorator: (child, index, animation) {
+                    return AnimatedBuilder(
+                      animation: animation,
+                      builder: (context, child) {
+                        final animValue =
+                            Curves.easeInOut.transform(animation.value);
+                        final elevation = lerpDouble(0, 4, animValue)!;
+                        final proxyColors = context.tawtColors;
+                        return Material(
+                          color: proxyColors.background,
+                          surfaceTintColor: Colors.transparent,
+                          shadowColor: proxyColors.scrim,
+                          elevation: elevation,
+                          borderRadius: BorderRadius.circular(16),
+                          clipBehavior: Clip.antiAlias,
+                          child: child,
+                        );
+                      },
+                      child: child,
+                    );
+                  },
                   itemCount: pending.length,
                   onReorderItem: (oldIndex, newIndex) {
                     notifier.reorderTasks(oldIndex, newIndex);
