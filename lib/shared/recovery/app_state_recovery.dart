@@ -466,6 +466,13 @@ abstract final class AppStateRecoveryResolver {
     }
 
     if (checkpoint.timerRunning) {
+      if (!legacyTimer.state.running) {
+        return (
+          isTrusted: false,
+          reason:
+              'Running Phase 1 checkpoint disagrees with paused timer snapshot',
+        );
+      }
       final startMs = checkpoint.sessionStartMs;
       final endMs = checkpoint.sessionEndMs;
       if (startMs == null || endMs == null) {
@@ -474,13 +481,42 @@ abstract final class AppStateRecoveryResolver {
           reason: 'Running Phase 1 checkpoint missing session timestamps',
         );
       }
+      if (startMs < 0 || endMs < 0 || endMs < startMs) {
+        return (
+          isTrusted: false,
+          reason: 'Running Phase 1 checkpoint has invalid session timestamps',
+        );
+      }
+      final timerStartMs = legacyTimer.state.startTimestampMs;
+      final timerEndMs = legacyTimer.state.endTimestampMs;
+      if (timerStartMs == null || timerEndMs == null) {
+        return (
+          isTrusted: false,
+          reason: 'Legacy running timer snapshot missing session timestamps',
+        );
+      }
+      if (timerStartMs < 0 || timerEndMs < 0 || timerEndMs < timerStartMs) {
+        return (
+          isTrusted: false,
+          reason: 'Legacy running timer snapshot has invalid session timestamps',
+        );
+      }
+      if (startMs != timerStartMs || endMs != timerEndMs) {
+        return (
+          isTrusted: false,
+          reason: 'Session timestamp mismatch between checkpoint and timer '
+              '(checkpoint=[$startMs, $endMs], '
+              'timer=[$timerStartMs, $timerEndMs])',
+        );
+      }
       if (checkpoint.activeTaskId != null &&
           checkpoint.activeTaskAnchorMs != null) {
         final anchorMs = checkpoint.activeTaskAnchorMs!;
         if (anchorMs < startMs || anchorMs > checkpoint.checkpointMs) {
           return (
             isTrusted: false,
-            reason: 'Phase 1 active anchor timestamp outside session/checkpoint bounds',
+            reason:
+                'Phase 1 active anchor timestamp outside session/checkpoint bounds',
           );
         }
         final pending = _pendingTasksFrom(legacyTasks.tasks);
@@ -688,6 +724,32 @@ abstract final class AppStateRecoveryResolver {
       final rawRunning = decoded['running'];
       if (rawRunning is! bool) return null;
 
+      final rawStartMs = decoded['startTimestampMs'];
+      final int? startTimestampMs;
+      if (rawStartMs == null) {
+        startTimestampMs = null;
+      } else if (rawStartMs is int && rawStartMs >= 0) {
+        startTimestampMs = rawStartMs;
+      } else {
+        return null;
+      }
+
+      final rawEndMs = decoded['endTimestampMs'];
+      final int? endTimestampMs;
+      if (rawEndMs == null) {
+        endTimestampMs = null;
+      } else if (rawEndMs is int && rawEndMs >= 0) {
+        endTimestampMs = rawEndMs;
+      } else {
+        return null;
+      }
+
+      if (startTimestampMs != null &&
+          endTimestampMs != null &&
+          endTimestampMs < startTimestampMs) {
+        return null;
+      }
+
       final rawRev = decoded['snapshotRevision'];
       final snapshotRevision = rawRev is int && rawRev >= 0 ? rawRev : 0;
 
@@ -697,6 +759,8 @@ abstract final class AppStateRecoveryResolver {
           remainingSeconds: rawRemaining.clamp(0, maxPersistedRemainingSeconds),
           running: rawRunning,
           cycleCount: cycleCount,
+          startTimestampMs: startTimestampMs,
+          endTimestampMs: endTimestampMs,
         ),
         snapshotRevision: snapshotRevision,
       );

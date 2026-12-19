@@ -30,7 +30,7 @@ final class ActiveIntervalRecord {
     if (raw is! Map<String, dynamic>) return null;
     final taskId = raw['taskId'];
     final anchorMs = raw['anchorMs'];
-    if (taskId is! String || taskId.isEmpty) return null;
+    if (taskId is! String || taskId.trim().isEmpty) return null;
     if (anchorMs is! int || anchorMs < 0) return null;
     return ActiveIntervalRecord(
       taskId: taskId,
@@ -287,17 +287,29 @@ final class PersistedAppState {
 
     final seenIds = <String>{};
     for (final task in state.tasks) {
-      if (task.id.isEmpty) {
+      if (task.id.trim().isEmpty) {
         return 'task.id must be non-empty';
       }
       if (!seenIds.add(task.id)) {
         return 'Duplicate task.id: ${task.id}';
+      }
+      if (task.title.trim().isEmpty) {
+        return 'task.title must be non-empty for ${task.id}';
       }
       if (task.targetMinutes < 1 || task.targetMinutes > 1440) {
         return 'task.targetMinutes out of range for ${task.id}: ${task.targetMinutes}';
       }
       if (task.focusedMs < 0) {
         return 'task.focusedMs must be non-negative for ${task.id}';
+      }
+      if (task.createdAtMs < 0) {
+        return 'task.createdAtMs must be non-negative for ${task.id}';
+      }
+      if (task.completedAtMs != null && task.completedAtMs! < 0) {
+        return 'task.completedAtMs must be non-negative for ${task.id}';
+      }
+      if (task.updatedAtMs != null && task.updatedAtMs! < 0) {
+        return 'task.updatedAtMs must be non-negative for ${task.id}';
       }
     }
 
@@ -339,7 +351,7 @@ final class PersistedAppState {
       if (state.timer.mode != TimerMode.pomodoro) {
         return 'Non-Pomodoro timer must not retain an activeInterval';
       }
-      if (interval.taskId.isEmpty) {
+      if (interval.taskId.trim().isEmpty) {
         return 'activeInterval.taskId must be non-empty';
       }
       if (interval.anchorMs < 0) {
@@ -440,10 +452,10 @@ final class PersistedAppState {
     if (raw is! Map<String, dynamic>) return null;
 
     final id = raw['id'];
-    if (id is! String || id.isEmpty) return null;
+    if (id is! String || id.trim().isEmpty) return null;
 
     final title = raw['title'];
-    if (title is! String) return null;
+    if (title is! String || title.trim().isEmpty) return null;
 
     final targetMinutes = raw['targetMinutes'];
     if (targetMinutes is! int || targetMinutes < 1 || targetMinutes > 1440) {
@@ -464,13 +476,13 @@ final class PersistedAppState {
     if (priority is! int) return null;
 
     final createdAt = raw['createdAt'];
-    if (createdAt is! int) return null;
+    if (createdAt is! int || createdAt < 0) return null;
 
     final rawCompletedAt = raw['completedAt'];
     final int? completedAt;
     if (rawCompletedAt == null) {
       completedAt = null;
-    } else if (rawCompletedAt is int) {
+    } else if (rawCompletedAt is int && rawCompletedAt >= 0) {
       completedAt = rawCompletedAt;
     } else {
       return null;
@@ -480,7 +492,7 @@ final class PersistedAppState {
     final int? updatedAt;
     if (rawUpdatedAt == null) {
       updatedAt = null;
-    } else if (rawUpdatedAt is int) {
+    } else if (rawUpdatedAt is int && rawUpdatedAt >= 0) {
       updatedAt = rawUpdatedAt;
     } else {
       return null;

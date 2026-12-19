@@ -320,6 +320,78 @@ void main() {
         isNull,
       );
     });
+
+    test('rejects invalid task fields consistently in tryFromJson and validate', () {
+      PersistedAppState pausedWith(List<Task> tasks) {
+        return PersistedAppState(
+          revision: 1,
+          checkpointMs: null,
+          tasks: tasks,
+          activeInterval: null,
+          timer: const PersistedTimerRecord(
+            mode: TimerMode.pomodoro,
+            isRunning: false,
+            cycleCount: 0,
+            remainingSeconds: 1500,
+          ),
+        );
+      }
+
+      final invalidCases = <String, List<Task>>{
+        'empty id': [_makeTask(id: '')],
+        'whitespace-only id': [_makeTask(id: '   ')],
+        'empty title': [_makeTask(title: '')],
+        'whitespace-only title': [_makeTask(title: ' \t\n ')],
+        'negative createdAtMs': [_makeTask(createdAtMs: -1)],
+        'negative completedAtMs': [
+          _makeTask().copyWith(completedAtMs: () => -1),
+        ],
+        'negative updatedAtMs': [
+          _makeTask().copyWith(updatedAtMs: () => -1),
+        ],
+        'targetMinutes zero': [_makeTask(targetMinutes: 0)],
+        'targetMinutes above max': [_makeTask(targetMinutes: 1441)],
+        'negative focusedMs': [
+          const Task(
+            id: 't1',
+            title: 'Bad focus',
+            targetMinutes: 25,
+            focusedMs: -10,
+            status: TaskStatus.active,
+            priority: 0,
+            createdAtMs: 0,
+          ),
+        ],
+        'duplicate ids': [
+          _makeTask(id: 'dup', priority: 0),
+          _makeTask(id: 'dup', priority: 1),
+        ],
+      };
+
+      for (final entry in invalidCases.entries) {
+        final state = pausedWith(entry.value);
+        expect(
+          PersistedAppState.validate(state),
+          isNotNull,
+          reason: 'validate() should reject ${entry.key}',
+        );
+        expect(
+          PersistedAppState.tryFromJson(state.toJson()),
+          isNull,
+          reason: 'tryFromJson() should reject ${entry.key}',
+        );
+      }
+
+      // Negative activeInterval taskId whitespace-only also rejected
+      final runningBase = _runningPomodoroState().toJson();
+      expect(
+        PersistedAppState.tryFromJson({
+          ...runningBase,
+          'activeInterval': {'taskId': '   ', 'anchorMs': 100000},
+        }),
+        isNull,
+      );
+    });
   });
 
   group('AppStateRecoveryResolver recovery rules', () {
@@ -722,6 +794,178 @@ void main() {
         RecoveryOutcome.migratedConservativelyFromMismatchedPhase1,
       );
       expect(anchorRes.state.tasks.single.focusedMs, 10000); // zero extra added
+    });
+
+    test('validates legacy Phase 1 timer session timestamps strictly and preserves valid paused migration', () {
+      LegacyPersistedData customTimerLegacy({
+        required bool timerRunning,
+        required int? timerStartMs,
+        required int? timerEndMs,
+        int cpStartMs = 0,
+        int cpEndMs = 1500000,
+        String? anchorId = 't1',
+        int? anchorMs = 10000,
+        bool cpRunning = true,
+      }) {
+        return LegacyPersistedData(
+          rawTasksJson: jsonEncode({
+            'tasks': [_makeTask(id: 't1', focusedMs: 10000).toJson()],
+            'activeIntervalTaskId': anchorId,
+            'activeIntervalStartMs': anchorMs,
+            'snapshotRevision': 2,
+          }),
+          rawTimerJson: jsonEncode({
+            'mode': 'pomodoro',
+            'remainingSeconds': 1440,
+            'cycleCount': 1,
+            'running': timerRunning,
+            'startTimestampMs': timerStartMs,
+            'endTimestampMs': timerEndMs,
+            'snapshotRevision': 2,
+          }),
+          rawCheckpointJson: jsonEncode(
+            RecoveryCheckpoint(
+              revision: 3,
+              checkpointMs: 60000,
+              timerMode: TimerMode.pomodoro,
+              timerRunning: cpRunning,
+              cycleCount: 1,
+              remainingSecondsAtCheckpoint: 1440,
+              sessionStartMs: cpRunning ? cpStartMs : null,
+              sessionEndMs: cpRunning ? cpEndMs : null,
+              activeTaskId: cpRunning ? anchorId : null,
+              activeTaskAnchorMs: cpRunning ? anchorMs : null,
+              taskSnapshotRevision: 2,
+              timerSnapshotRevision: 2,
+            ).toJson(),
+          ),
+        );
+      }
+
+      // Mismatched startTimestampMs
+      final startMismatch = AppStateRecoveryResolver.resolve(
+        aggregateLoad: const AppStateLoadResult(status: AppStateLoadStatus.missing),
+        legacyData: customTimerLegacy(
+          timerRunning: true,
+          timerStartMs: 5000,
+          timerEndMs: 1500000,
+        ),
+        settings: settings,
+      );
+      expect(
+        startMismatch.outcome,
+        RecoveryOutcome.migratedConservativelyFromMismatchedPhase1,
+      );
+      expect(startMismatch.state.tasks.single.focusedMs, 10000);
+      expect(startMismatch.state.activeInterval, isNull);
+      expect(startMismatch.state.timer.isRunning, isFalse);
+
+      // Mismatched endTimestampMs
+      final endMismatch = AppStateRecoveryResolver.resolve(
+        aggregateLoad: const AppStateLoadResult(status: AppStateLoadStatus.missing),
+        legacyData: customTimerLegacy(
+          timerRunning: true,
+          timerStartMs: 0,
+          timerEndMs: 1505000,
+        ),
+        settings: settings,
+      );
+      expect(
+        endMismatch.outcome,
+        RecoveryOutcome.migratedConservativelyFromMismatchedPhase1,
+      );
+      expect(endMismatch.state.tasks.single.focusedMs, 10000);
+      expect(endMismatch.state.activeInterval, isNull);
+
+      // Missing startTimestampMs
+      final missingStart = AppStateRecoveryResolver.resolve(
+        aggregateLoad: const AppStateLoadResult(status: AppStateLoadStatus.missing),
+        legacyData: customTimerLegacy(
+          timerRunning: true,
+          timerStartMs: null,
+          timerEndMs: 1500000,
+        ),
+        settings: settings,
+      );
+      expect(
+        missingStart.outcome,
+        RecoveryOutcome.migratedConservativelyFromMismatchedPhase1,
+      );
+      expect(missingStart.state.tasks.single.focusedMs, 10000);
+      expect(missingStart.state.activeInterval, isNull);
+
+      // Missing endTimestampMs
+      final missingEnd = AppStateRecoveryResolver.resolve(
+        aggregateLoad: const AppStateLoadResult(status: AppStateLoadStatus.missing),
+        legacyData: customTimerLegacy(
+          timerRunning: true,
+          timerStartMs: 0,
+          timerEndMs: null,
+        ),
+        settings: settings,
+      );
+      expect(
+        missingEnd.outcome,
+        RecoveryOutcome.migratedConservativelyFromMismatchedPhase1,
+      );
+      expect(missingEnd.state.tasks.single.focusedMs, 10000);
+      expect(missingEnd.state.activeInterval, isNull);
+
+      // Invalid timestamp ordering (endTimestampMs < startTimestampMs)
+      final invertedOrder = AppStateRecoveryResolver.resolve(
+        aggregateLoad: const AppStateLoadResult(status: AppStateLoadStatus.missing),
+        legacyData: customTimerLegacy(
+          timerRunning: true,
+          timerStartMs: 100000,
+          timerEndMs: 90000,
+        ),
+        settings: settings,
+      );
+      expect(
+        invertedOrder.outcome,
+        RecoveryOutcome.migratedConservativelyFromMismatchedPhase1,
+      );
+      expect(invertedOrder.state.tasks.single.focusedMs, 10000);
+      expect(invertedOrder.state.activeInterval, isNull);
+
+      // Running checkpoint with paused timer snapshot
+      final runningDisagreement = AppStateRecoveryResolver.resolve(
+        aggregateLoad: const AppStateLoadResult(status: AppStateLoadStatus.missing),
+        legacyData: customTimerLegacy(
+          timerRunning: false,
+          timerStartMs: 0,
+          timerEndMs: 1500000,
+        ),
+        settings: settings,
+      );
+      expect(
+        runningDisagreement.outcome,
+        RecoveryOutcome.migratedConservativelyFromMismatchedPhase1,
+      );
+      expect(runningDisagreement.state.tasks.single.focusedMs, 10000);
+      expect(runningDisagreement.state.activeInterval, isNull);
+
+      // Valid paused legacy snapshot with no running session timestamps must succeed
+      final validPaused = AppStateRecoveryResolver.resolve(
+        aggregateLoad: const AppStateLoadResult(status: AppStateLoadStatus.missing),
+        legacyData: customTimerLegacy(
+          timerRunning: false,
+          timerStartMs: null,
+          timerEndMs: null,
+          anchorId: null,
+          anchorMs: null,
+          cpRunning: false,
+        ),
+        settings: settings,
+      );
+      expect(
+        validPaused.outcome,
+        RecoveryOutcome.migratedFromValidPhase1Checkpoint,
+      );
+      expect(validPaused.state.timer.isRunning, isFalse);
+      expect(validPaused.state.timer.remainingSeconds, 1440);
+      expect(validPaused.state.tasks.single.focusedMs, 10000);
+      expect(validPaused.state.activeInterval, isNull);
     });
 
     test('missing legacy records initializes empty paused state', () {
