@@ -2,10 +2,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../features/settings/data/settings_repository.dart';
+import '../../features/settings/domain/settings.dart';
 import '../../features/settings/presentation/settings_notifier.dart';
 import '../../features/tasks/data/task_repository_impl.dart';
 import '../../features/tasks/domain/task_repository.dart';
 import '../../features/timer/data/timer_repository.dart';
+import '../recovery/app_state_coordinator.dart';
+import '../recovery/app_state_recovery.dart';
 import '../recovery/app_state_store.dart';
 import '../recovery/recovery_checkpoint.dart';
 import '../services/clock.dart';
@@ -34,14 +37,20 @@ final settingsRepositoryProvider = Provider<SettingsRepository>((ref) {
   return SharedPrefsSettingsRepository(ref.watch(sharedPreferencesProvider));
 });
 
+/// Legacy task repository kept only for migration compatibility and legacy
+/// tests. New runtime mutations persist solely through [appStateCoordinatorProvider].
 final taskRepositoryProvider = Provider<TaskRepository>((ref) {
   return SharedPrefsTaskRepository(ref.watch(sharedPreferencesProvider));
 });
 
+/// Legacy timer repository kept only for migration compatibility and legacy
+/// tests. New runtime mutations persist solely through [appStateCoordinatorProvider].
 final timerRepositoryProvider = Provider<TimerRepository>((ref) {
   return SharedPrefsTimerRepository(ref.watch(sharedPreferencesProvider));
 });
 
+/// Legacy checkpoint repository kept only for migration compatibility and
+/// legacy tests. New runtime mutations persist solely through [appStateCoordinatorProvider].
 final recoveryCheckpointRepositoryProvider =
     Provider<RecoveryCheckpointRepository>((ref) {
   return SharedPrefsRecoveryCheckpointRepository(
@@ -57,6 +66,23 @@ final appStateStoreProvider = Provider<AppStateStore>((ref) {
   return SharedPrefsAppStateStore(ref.watch(keyValueStorageBackendProvider));
 });
 
+final appStateCoordinatorProvider = Provider<AppStateCoordinator>((ref) {
+  return AppStateCoordinator(
+    store: ref.watch(appStateStoreProvider),
+    legacyBackend: ref.watch(keyValueStorageBackendProvider),
+  );
+});
+
+/// Single-shot cold-start hydration/recovery evaluated once per container so
+/// both [TimerNotifier] and [TasksNotifier] build from the exact same
+/// authoritative aggregate regardless of initialization order.
+final hydratedAppStateProvider = Provider<AppStateRecoveryResolution>((ref) {
+  final coordinator = ref.read(appStateCoordinatorProvider);
+  final Settings settings = ref.read<Settings>(settingsProvider);
+  return coordinator.hydrateSync(settings: settings);
+});
+
+/// Legacy Phase 1 checkpoint committer kept only for compatibility tests.
 final checkpointCommitterProvider = Provider<CheckpointCommitter>((ref) {
   return CheckpointCommitter(
     taskRepository: ref.watch(taskRepositoryProvider),
@@ -65,9 +91,8 @@ final checkpointCommitterProvider = Provider<CheckpointCommitter>((ref) {
   );
 });
 
-/// Evaluated once per cold start so both TimerNotifier and TasksNotifier
-/// recover from the exact same committed checkpoint boundary regardless of
-/// provider initialization order.
+/// Legacy Phase 1 recovery provider kept only for compatibility tests.
+/// Runtime notifiers hydrate exclusively from [hydratedAppStateProvider].
 final coldStartRecoveryProvider = Provider<ColdStartRecoveryResult>((ref) {
   final checkpointRepo = ref.read(recoveryCheckpointRepositoryProvider);
   final taskRepo = ref.read(taskRepositoryProvider);

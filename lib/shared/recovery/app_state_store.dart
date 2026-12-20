@@ -99,6 +99,19 @@ abstract interface class AppStateStore {
   /// currently stored on disk (or at least `max(state.revision, 1)` if missing
   /// or corrupt).
   Future<PersistedAppState> writeState(PersistedAppState state);
+
+  /// Executes cold-start load, resolution, and optional persistence inside the
+  /// same exclusive FIFO lock as [update] and [writeState].
+  ///
+  /// [resolve] receives the fresh [AppStateLoadResult] read inside the lock.
+  /// Returning `null` skips persistence and completes with `null`. Returning a
+  /// non-null [PersistedAppState] validates it, assigns a monotonic revision
+  /// strictly greater than any valid aggregate currently on disk (or at least
+  /// `max(state.revision, 1)` when missing or corrupt), and persists it before
+  /// the lock is released.
+  Future<PersistedAppState?> recover(
+    PersistedAppState? Function(AppStateLoadResult loaded) resolve,
+  );
 }
 
 class SharedPrefsAppStateStore implements AppStateStore {
@@ -189,18 +202,39 @@ class SharedPrefsAppStateStore implements AppStateStore {
   Future<PersistedAppState> writeState(PersistedAppState state) {
     return _enqueue(() async {
       final loaded = load();
-      final nextRevision = loaded.isFound
-          ? math.max(state.revision, loaded.state!.revision + 1)
-          : math.max(state.revision, 1);
-
-      final nextState = state.copyWith(
-        schemaVersion: PersistedAppState.currentSchemaVersion,
-        revision: nextRevision,
-      );
-      _assertValid(nextState);
-      await _persistOrThrow(nextState);
-      return nextState;
+      return _persistWithMonotonicRevision(loaded, state);
     });
+  }
+
+  @override
+  Future<PersistedAppState?> recover(
+    PersistedAppState? Function(AppStateLoadResult loaded) resolve,
+  ) {
+    return _enqueue(() async {
+      final loaded = load();
+      final candidate = resolve(loaded);
+      if (candidate == null) {
+        return null;
+      }
+      return _persistWithMonotonicRevision(loaded, candidate);
+    });
+  }
+
+  Future<PersistedAppState> _persistWithMonotonicRevision(
+    AppStateLoadResult loaded,
+    PersistedAppState state,
+  ) async {
+    final nextRevision = loaded.isFound
+        ? math.max(state.revision, loaded.state!.revision + 1)
+        : math.max(state.revision, 1);
+
+    final nextState = state.copyWith(
+      schemaVersion: PersistedAppState.currentSchemaVersion,
+      revision: nextRevision,
+    );
+    _assertValid(nextState);
+    await _persistOrThrow(nextState);
+    return nextState;
   }
 
   Future<T> _enqueue<T>(Future<T> Function() action) {

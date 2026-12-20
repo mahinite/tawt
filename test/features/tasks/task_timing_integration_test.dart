@@ -16,6 +16,8 @@ import 'package:tawt/features/timer/data/timer_repository.dart';
 import 'package:tawt/features/timer/domain/timer_mode.dart';
 import 'package:tawt/features/timer/presentation/timer_notifier.dart';
 import 'package:tawt/shared/providers/app_providers.dart';
+import 'package:tawt/shared/recovery/app_state_store.dart';
+import 'package:tawt/shared/recovery/persisted_app_state.dart';
 import 'package:tawt/shared/recovery/recovery_checkpoint.dart';
 import 'package:tawt/shared/services/clock.dart';
 import 'package:tawt/shared/services/notification_service.dart';
@@ -38,19 +40,21 @@ class _FakeClock implements Clock {
   int nowMs() => _now.millisecondsSinceEpoch;
 }
 
-class _CountingTaskRepository implements TaskRepository {
-  _CountingTaskRepository(this._inner);
+class _CountingKeyValueBackend implements KeyValueStorageBackend {
+  _CountingKeyValueBackend(this._inner);
 
-  final TaskRepository _inner;
-  int saveCount = 0;
+  final KeyValueStorageBackend _inner;
+  final Map<String, int> writeCounts = <String, int>{};
+
+  int writesTo(String key) => writeCounts[key] ?? 0;
 
   @override
-  TasksSnapshot load() => _inner.load();
+  String? readString(String key) => _inner.readString(key);
 
   @override
-  Future<void> save(TasksSnapshot snapshot) {
-    saveCount++;
-    return _inner.save(snapshot);
+  Future<bool> writeString(String key, String value) {
+    writeCounts[key] = (writeCounts[key] ?? 0) + 1;
+    return _inner.writeString(key, value);
   }
 }
 
@@ -101,7 +105,7 @@ Future<
       ProviderContainer container,
       SharedPreferences prefs,
       _FakeClock clock,
-      _CountingTaskRepository taskRepo,
+      _CountingKeyValueBackend backend,
     })> _createEnv({
   Map<String, Object> initialPrefs = const {},
   DateTime? initialTime,
@@ -109,13 +113,13 @@ Future<
   SharedPreferences.setMockInitialValues(initialPrefs);
   final prefs = await SharedPreferences.getInstance();
   final clock = _FakeClock(initialTime);
-  final taskRepo = _CountingTaskRepository(SharedPrefsTaskRepository(prefs));
+  final backend = _CountingKeyValueBackend(SharedPrefsKeyValueBackend(prefs));
 
   final container = ProviderContainer(
     overrides: [
       sharedPreferencesProvider.overrideWithValue(prefs),
       clockProvider.overrideWithValue(clock),
-      taskRepositoryProvider.overrideWithValue(taskRepo),
+      keyValueStorageBackendProvider.overrideWithValue(backend),
       notificationServiceProvider
           .overrideWithValue(const NoopNotificationService()),
       soundServiceProvider.overrideWithValue(const NoopSoundService()),
@@ -127,7 +131,7 @@ Future<
     container: container,
     prefs: prefs,
     clock: clock,
-    taskRepo: taskRepo,
+    backend: backend,
   );
 }
 
@@ -621,12 +625,18 @@ void main() {
       env.clock.advance(const Duration(seconds: 40));
       timer.reconcileWithClock();
       await _flushMicrotasks();
-      final savesAfterFirst = env.taskRepo.saveCount;
+      final savesAfterFirst =
+          env.backend.writesTo(PersistedAppState.storageKey);
 
       timer.reconcileWithClock();
       await _flushMicrotasks();
       expect(_taskById(env.container, id).focusedMs, 40000);
-      expect(env.taskRepo.saveCount, savesAfterFirst);
+      expect(
+        env.backend.writesTo(PersistedAppState.storageKey),
+        savesAfterFirst,
+      );
+      expect(env.backend.writesTo(SharedPrefsTaskRepository.storageKey), 0);
+      expect(env.backend.writesTo(SharedPrefsTimerRepository.storageKey), 0);
     });
 
     test('checkpointIfDue skips writes under 30s and writes once at 30s', () async {
@@ -639,28 +649,39 @@ void main() {
 
       timer.start();
       await _flushMicrotasks();
-      final initialSaves = env.taskRepo.saveCount;
+      final initialSaves = env.backend.writesTo(PersistedAppState.storageKey);
       final endMs = env.container.read(timerProvider).endTimestampMs;
 
       env.clock.advance(const Duration(seconds: 10));
       tasks.checkpointIfDue(maxEndMs: endMs);
       await _flushMicrotasks();
-      expect(env.taskRepo.saveCount, initialSaves);
+      expect(
+        env.backend.writesTo(PersistedAppState.storageKey),
+        initialSaves,
+      );
 
       env.clock.advance(const Duration(seconds: 19));
       tasks.checkpointIfDue(maxEndMs: endMs);
       await _flushMicrotasks();
-      expect(env.taskRepo.saveCount, initialSaves);
+      expect(
+        env.backend.writesTo(PersistedAppState.storageKey),
+        initialSaves,
+      );
 
       env.clock.advance(const Duration(seconds: 1));
       tasks.checkpointIfDue(maxEndMs: endMs);
       await _flushMicrotasks();
-      expect(env.taskRepo.saveCount, initialSaves + 1);
+      expect(
+        env.backend.writesTo(PersistedAppState.storageKey),
+        initialSaves + 1,
+      );
       expect(_taskById(env.container, id).focusedMs, 30000);
       expect(
         env.container.read(tasksProvider).activeIntervalStartMs,
         env.clock.nowMs(),
       );
+      expect(env.backend.writesTo(SharedPrefsTaskRepository.storageKey), 0);
+      expect(env.backend.writesTo(SharedPrefsTimerRepository.storageKey), 0);
     });
 
     test('cold-start recovery recovers partial time up to committed checkpoint, stays paused, and never double-credits on second restart', () async {
@@ -865,10 +886,12 @@ void main() {
       await _flushMicrotasks();
 
       final saved = jsonDecode(
-        env.prefs.getString(SharedPrefsTaskRepository.storageKey)!,
+        env.prefs.getString(PersistedAppState.storageKey)!,
       ) as Map<String, dynamic>;
-      expect(saved['activeIntervalTaskId'], isNull);
-      expect(saved['activeIntervalStartMs'], isNull);
+      expect(saved['activeInterval'], isNull);
+      expect(saved['checkpointMs'], isNull);
+      expect(env.backend.writesTo(SharedPrefsTaskRepository.storageKey), 0);
+      expect(env.backend.writesTo(SharedPrefsTimerRepository.storageKey), 0);
     });
 
     test('serialized task saves prevent older snapshots from overwriting newer state', () async {

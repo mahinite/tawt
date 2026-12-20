@@ -152,25 +152,31 @@ abstract final class AppStateRecoveryResolver {
     );
   }
 
-  /// Resolves cold-start recovery and persists the resulting aggregate if
-  /// needed. Propagates any storage failure so callers can never mistake a
+  /// Resolves cold-start recovery and persists the resulting aggregate inside
+  /// [store]'s exclusive lock so recovery cannot race with concurrent
+  /// mutations. Propagates any storage failure so callers can never mistake a
   /// failed recovery write for a successful recovery.
   static Future<AppStateRecoveryResolution> recoverAndPersist({
     required AppStateStore store,
     required KeyValueStorageBackend legacyBackend,
     required Settings settings,
   }) async {
-    final resolution = resolve(
-      aggregateLoad: store.load(),
-      legacyData: LegacyPersistedData.fromBackend(legacyBackend),
-      settings: settings,
-    );
+    AppStateRecoveryResolution? captured;
+    final persisted = await store.recover((loaded) {
+      final resolution = resolve(
+        aggregateLoad: loaded,
+        legacyData: LegacyPersistedData.fromBackend(legacyBackend),
+        settings: settings,
+      );
+      captured = resolution;
+      return resolution.needsPersist ? resolution.state : null;
+    });
 
-    if (!resolution.needsPersist) {
+    final resolution = captured!;
+    if (persisted == null) {
       return resolution;
     }
 
-    final persisted = await store.writeState(resolution.state);
     return resolution.copyWith(
       state: persisted,
       needsPersist: false,

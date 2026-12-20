@@ -6,12 +6,13 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../shared/providers/app_providers.dart';
+import '../../../shared/recovery/app_state_coordinator.dart';
+import '../../../shared/recovery/persisted_app_state.dart';
 import '../../settings/domain/settings.dart';
 import '../../settings/presentation/settings_notifier.dart';
 import '../../timer/domain/timer_mode.dart';
 import '../../timer/presentation/timer_notifier.dart';
 import '../domain/task.dart';
-import '../domain/task_repository.dart';
 import '../domain/task_timing.dart';
 
 @immutable
@@ -68,6 +69,21 @@ class TasksState {
   }
 }
 
+/// Describes a task flush outcome that can be applied onto the latest
+/// persisted task list inside [AppStateStore]'s lock.
+@immutable
+class TaskFlushResult {
+  const TaskFlushResult({
+    required this.tasksTransform,
+    required this.nextActiveTaskId,
+    required this.nextActiveStartMs,
+  });
+
+  final TasksTransform tasksTransform;
+  final String? nextActiveTaskId;
+  final int? nextActiveStartMs;
+}
+
 @immutable
 class _DeletedTaskRecord {
   const _DeletedTaskRecord({
@@ -91,7 +107,6 @@ class TasksNotifier extends Notifier<TasksState> {
 
   List<String> _lastExpiredTaskIds = const [];
   int _expiryRevision = 0;
-  int _snapshotRevision = 0;
 
   bool get hasUndoRecord => _lastDeletedTask != null;
   int get undoRevision => _undoRevision;
@@ -99,12 +114,9 @@ class TasksNotifier extends Notifier<TasksState> {
   List<String> get lastExpiredTaskIds => _lastExpiredTaskIds;
   int get expiryRevision => _expiryRevision;
 
-  int get snapshotRevision => _snapshotRevision;
-
   @override
   TasksState build() {
-    final recovery = ref.read(coldStartRecoveryProvider);
-    _snapshotRevision = recovery.tasksSnapshot.snapshotRevision;
+    final recovery = ref.read(hydratedAppStateProvider);
     _lastExpiredTaskIds =
         List<String>.unmodifiable(recovery.newlyExpiredTaskIds);
     _expiryRevision = recovery.newlyExpiredTaskIds.isEmpty ? 0 : 1;
@@ -112,19 +124,9 @@ class TasksNotifier extends Notifier<TasksState> {
     ref.listen<Settings>(settingsProvider, _onSettingsChanged);
 
     return TasksState(
-      tasks: recovery.tasksSnapshot.tasks,
-      activeIntervalTaskId: recovery.tasksSnapshot.activeIntervalTaskId,
-      activeIntervalStartMs: recovery.tasksSnapshot.activeIntervalStartMs,
-    );
-  }
-
-  TasksSnapshot currentSnapshot({bool incrementRevision = false}) {
-    final rev = incrementRevision ? ++_snapshotRevision : _snapshotRevision;
-    return TasksSnapshot(
-      tasks: state.tasks,
-      activeIntervalTaskId: state.activeIntervalTaskId,
-      activeIntervalStartMs: state.activeIntervalStartMs,
-      snapshotRevision: rev,
+      tasks: recovery.state.tasks,
+      activeIntervalTaskId: recovery.state.activeInterval?.taskId,
+      activeIntervalStartMs: recovery.state.activeInterval?.anchorMs,
     );
   }
 
@@ -136,15 +138,11 @@ class TasksNotifier extends Notifier<TasksState> {
     state = state.copyWith(draftMinutes: minutes);
   }
 
-  /// Starts a fresh active interval for the current head active task.
+  /// Starts a fresh in-memory active interval for the current head active task.
   ///
-  /// Idempotent when an interval is already running for that exact task.
-  /// Returns the resulting [TasksSnapshot] so callers coordinating a unified
-  /// checkpoint can persist tasks, timer, and checkpoint in strict order.
-  TasksSnapshot startActiveInterval({
-    required int atMs,
-    bool persist = true,
-  }) {
+  /// Persistence is coordinated by the caller ([TimerNotifier.commitBoundary])
+  /// so timer, active interval, tasks, and checkpointMs commit atomically.
+  ({String? taskId, int? anchorMs}) startActiveInterval({required int atMs}) {
     final active = state.activeTask;
     if (active == null) {
       if (state.hasActiveInterval) {
@@ -152,33 +150,26 @@ class TasksNotifier extends Notifier<TasksState> {
           activeIntervalTaskId: () => null,
           activeIntervalStartMs: () => null,
         );
-        final snapshot = currentSnapshot(incrementRevision: true);
-        if (persist) _saveSnapshot(snapshot);
-        return snapshot;
       }
-      return currentSnapshot();
+      return (taskId: null, anchorMs: null);
     }
 
     if (state.activeIntervalTaskId == active.id &&
         state.activeIntervalStartMs != null) {
-      return currentSnapshot();
+      return (taskId: active.id, anchorMs: state.activeIntervalStartMs);
     }
 
     state = state.copyWith(
       activeIntervalTaskId: () => active.id,
       activeIntervalStartMs: () => atMs,
     );
-    final snapshot = currentSnapshot(incrementRevision: true);
-    if (persist) _saveSnapshot(snapshot);
-    return snapshot;
+    return (taskId: active.id, anchorMs: atMs);
   }
 
-  /// Flushes accumulated task time against [TaskTiming] and atomically updates
-  /// both the task queue and interval anchor.
-  ///
-  /// Returns the updated [TasksSnapshot] when state changed, or `null` when
-  /// no flush update occurred.
-  TasksSnapshot? flushActiveInterval({
+  /// Flushes accumulated task time against [TaskTiming] and returns a
+  /// transform-based [TaskFlushResult] when state changed, or `null` when no
+  /// flush update occurred.
+  TaskFlushResult? flushActiveInterval({
     int? maxEndMs,
     bool keepRunning = false,
     int? overrideNowMs,
@@ -193,8 +184,8 @@ class TasksNotifier extends Notifier<TasksState> {
     );
   }
 
-  /// Runs lightweight in-memory checks on timer ticks and persists a unified
-  /// recovery checkpoint only when a task expires/advances or the 30-second
+  /// Runs lightweight in-memory checks on timer ticks and persists a single
+  /// aggregate boundary only when a task expires/advances or the 30-second
   /// coarse checkpoint interval is reached.
   void checkpointIfDue({int? maxEndMs}) {
     final anchorTaskId = state.activeIntervalTaskId;
@@ -207,21 +198,22 @@ class TasksNotifier extends Notifier<TasksState> {
 
     if (pending.isEmpty || pending.first.id != anchorTaskId) {
       final runningPomodoro = _isPomodoroRunning();
-      final updatedSnapshot = _flushInternal(
+      final flushResult = _flushInternal(
         nowMs: cutoffMs,
         maxEndMs: maxEndMs,
         keepRunning: runningPomodoro,
         persist: false,
       );
-      if (updatedSnapshot != null) {
+      if (flushResult != null) {
         if (runningPomodoro) {
-          ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
+          ref.read(timerProvider.notifier).commitBoundary(
                 checkpointMs: cutoffMs,
-                tasksSnapshot: updatedSnapshot,
-                persistTasks: true,
+                tasksTransform: flushResult.tasksTransform,
+                activeIntervalTaskId: flushResult.nextActiveTaskId,
+                activeIntervalStartMs: flushResult.nextActiveStartMs,
               );
         } else {
-          _saveSnapshot(updatedSnapshot);
+          _commitTasksOnly(flushResult.tasksTransform);
         }
       }
       return;
@@ -249,21 +241,22 @@ class TasksNotifier extends Notifier<TasksState> {
             checkpointIntervalMs;
 
     if (autoExpired || manualJustExpired || checkpointDue) {
-      final updatedSnapshot = _flushInternal(
+      final flushResult = _flushInternal(
         nowMs: cutoffMs,
         maxEndMs: maxEndMs,
         keepRunning: true,
         persist: false,
       );
-      if (updatedSnapshot != null) {
+      if (flushResult != null) {
         if (_isPomodoroRunning()) {
-          ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
+          ref.read(timerProvider.notifier).commitBoundary(
                 checkpointMs: cutoffMs,
-                tasksSnapshot: updatedSnapshot,
-                persistTasks: true,
+                tasksTransform: flushResult.tasksTransform,
+                activeIntervalTaskId: flushResult.nextActiveTaskId,
+                activeIntervalStartMs: flushResult.nextActiveStartMs,
               );
         } else {
-          _saveSnapshot(updatedSnapshot);
+          _commitTasksOnly(flushResult.tasksTransform);
         }
       }
     }
@@ -305,19 +298,77 @@ class TasksNotifier extends Notifier<TasksState> {
       activeIntervalStartMs: shouldStartInterval ? () => nowMs : null,
     );
 
+    List<Task> addTransform(List<Task> currentTasks) {
+      if (currentTasks.any((t) => t.id == newTask.id)) {
+        return currentTasks;
+      }
+      final priority = currentTasks.isEmpty
+          ? newTask.priority
+          : math.max(
+              newTask.priority,
+              currentTasks.map((t) => t.priority).reduce(math.max) + 1,
+            );
+      return [...currentTasks, newTask.copyWith(priority: priority)];
+    }
+
     if (shouldStartInterval) {
       final timerState = ref.read(timerProvider);
       final cutoffMs = timerState.endTimestampMs != null
           ? math.min(nowMs, timerState.endTimestampMs!)
           : nowMs;
-      final snapshot = currentSnapshot(incrementRevision: true);
-      ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
-            checkpointMs: cutoffMs,
-            tasksSnapshot: snapshot,
-            persistTasks: true,
-          );
+      final coordinator = ref.read(appStateCoordinatorProvider);
+      final timerRecord = AppStateCoordinator.timerRecordFromState(
+        timerState,
+        fallbackStartMs: cutoffMs,
+      );
+      final effectiveCheckpointMs = timerRecord.isRunning
+          ? math.max(cutoffMs, timerRecord.sessionStartMs!)
+          : null;
+      final prevCheckpointMs = coordinator.lastCheckpointMs;
+      coordinator.noteScheduledCheckpointMs(effectiveCheckpointMs);
+
+      final future = coordinator.commitBoundary(
+        transform: (current) {
+          final nextTasks = addTransform(current.tasks);
+          if (current.timer.isRunning &&
+              current.timer.mode == TimerMode.pomodoro &&
+              current.activeInterval == null &&
+              current.headActiveTask == null) {
+            final startMs = current.timer.sessionStartMs!;
+            final cpMs = math.max(cutoffMs, startMs);
+            final interval = AppStateCoordinator.buildValidatedInterval(
+              timer: current.timer,
+              checkpointMs: cpMs,
+              tasks: nextTasks,
+              taskId: newTask.id,
+              anchorMs: cpMs,
+            );
+            return PersistedAppState(
+              schemaVersion: PersistedAppState.currentSchemaVersion,
+              revision: current.revision,
+              checkpointMs: cpMs,
+              tasks: nextTasks,
+              activeInterval: interval,
+              timer: timerRecord.isRunning &&
+                      timerRecord.sessionStartMs == current.timer.sessionStartMs
+                  ? current.timer
+                      .copyWith(remainingSeconds: timerRecord.remainingSeconds)
+                  : current.timer,
+            );
+          }
+          return current.copyWith(tasks: nextTasks);
+        },
+      );
+      coordinator.dispatch(
+        future.catchError((Object error) {
+          if (coordinator.lastCheckpointMs == effectiveCheckpointMs) {
+            coordinator.noteScheduledCheckpointMs(prevCheckpointMs);
+          }
+          throw error;
+        }),
+      );
     } else {
-      _persist();
+      _commitTasksOnly(addTransform);
     }
   }
 
@@ -331,8 +382,9 @@ class TasksNotifier extends Notifier<TasksState> {
         ? math.min(nowMs, timerState.endTimestampMs!)
         : nowMs;
 
+    TaskFlushResult? flushResult;
     if (wasCurrentTask && state.hasActiveInterval) {
-      _flushInternal(
+      flushResult = _flushInternal(
         nowMs: cutoffMs,
         maxEndMs: runningPomodoro ? timerState.endTimestampMs : null,
         keepRunning: false,
@@ -353,16 +405,18 @@ class TasksNotifier extends Notifier<TasksState> {
       if (wasCurrentTask) {
         _syncAnchorWithCurrentTimer(nowMs: cutoffMs);
         if (runningPomodoro) {
-          final snapshot = currentSnapshot(incrementRevision: true);
-          ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
+          ref.read(timerProvider.notifier).commitBoundary(
                 checkpointMs: cutoffMs,
-                tasksSnapshot: snapshot,
-                persistTasks: true,
+                tasksTransform: flushResult?.tasksTransform,
+                activeIntervalTaskId: state.activeIntervalTaskId,
+                activeIntervalStartMs: state.activeIntervalStartMs,
               );
           return;
         }
       }
-      _persist();
+      if (flushResult != null) {
+        _commitTasksOnly(flushResult.tasksTransform);
+      }
       return;
     }
 
@@ -375,29 +429,46 @@ class TasksNotifier extends Notifier<TasksState> {
       );
     }).toList(growable: false);
 
+    List<Task> markCompleted(List<Task> currentTasks) {
+      final base = flushResult != null
+          ? flushResult.tasksTransform(currentTasks)
+          : currentTasks;
+      return base.map((t) {
+        if (t.id != id) return t;
+        return t.copyWith(
+          status: TaskStatus.completed,
+          completedAtMs: () => cutoffMs,
+          updatedAtMs: () => cutoffMs,
+        );
+      }).toList(growable: false);
+    }
+
     if (!wasCurrentTask) {
       state = state.copyWith(tasks: updated);
-      _persist();
+      _commitTasksOnly(markCompleted);
       return;
     }
 
     final pendingAfter = _pendingTasksFrom(updated);
     final shouldRunNext = runningPomodoro && pendingAfter.isNotEmpty;
+    final nextActiveId = shouldRunNext ? pendingAfter.first.id : null;
+    final nextActiveStartMs = shouldRunNext ? cutoffMs : null;
+
     state = state.copyWith(
       tasks: updated,
-      activeIntervalTaskId: () => shouldRunNext ? pendingAfter.first.id : null,
-      activeIntervalStartMs: () => shouldRunNext ? cutoffMs : null,
+      activeIntervalTaskId: () => nextActiveId,
+      activeIntervalStartMs: () => nextActiveStartMs,
     );
 
     if (runningPomodoro) {
-      final snapshot = currentSnapshot(incrementRevision: true);
-      ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
+      ref.read(timerProvider.notifier).commitBoundary(
             checkpointMs: cutoffMs,
-            tasksSnapshot: snapshot,
-            persistTasks: true,
+            tasksTransform: markCompleted,
+            activeIntervalTaskId: nextActiveId,
+            activeIntervalStartMs: nextActiveStartMs,
           );
     } else {
-      _persist();
+      _commitTasksOnly(markCompleted);
     }
   }
 
@@ -414,8 +485,9 @@ class TasksNotifier extends Notifier<TasksState> {
         ? math.min(nowMs, timerState.endTimestampMs!)
         : nowMs;
 
+    TaskFlushResult? flushResult;
     if (wasCurrentTask && state.hasActiveInterval) {
-      _flushInternal(
+      flushResult = _flushInternal(
         nowMs: cutoffMs,
         maxEndMs: runningPomodoro ? timerState.endTimestampMs : null,
         keepRunning: false,
@@ -436,6 +508,13 @@ class TasksNotifier extends Notifier<TasksState> {
     final updated =
         state.tasks.where((t) => t.id != id).toList(growable: false);
 
+    List<Task> deleteTransform(List<Task> currentTasks) {
+      final base = flushResult != null
+          ? flushResult.tasksTransform(currentTasks)
+          : currentTasks;
+      return base.where((t) => t.id != id).toList(growable: false);
+    }
+
     if (wasCurrentTask) {
       state = state.copyWith(
         tasks: updated,
@@ -443,16 +522,16 @@ class TasksNotifier extends Notifier<TasksState> {
         activeIntervalStartMs: () => null,
       );
       if (runningPomodoro) {
-        // Bump snapshot revision and let pauseForTaskInterruption commit the
-        // unified task + timer + checkpoint boundary.
-        _snapshotRevision++;
-        ref.read(timerProvider.notifier).pauseForTaskInterruption();
+        ref.read(timerProvider.notifier).pauseForTaskInterruption(
+              cutoffMs: cutoffMs,
+              tasksTransform: deleteTransform,
+            );
       } else {
-        _persist();
+        _commitTasksOnly(deleteTransform);
       }
     } else {
       state = state.copyWith(tasks: updated);
-      _persist();
+      _commitTasksOnly(deleteTransform);
     }
   }
 
@@ -475,7 +554,45 @@ class TasksNotifier extends Notifier<TasksState> {
       activeIntervalTaskId: activeChanged ? () => null : null,
       activeIntervalStartMs: activeChanged ? () => null : null,
     );
-    _persist();
+
+    final coordinator = ref.read(appStateCoordinatorProvider);
+    final restoredTask = record.task;
+    final originalIndex = record.originalIndex;
+
+    List<Task> restoreTransform(List<Task> currentTasks) {
+      if (currentTasks.any((t) => t.id == restoredTask.id)) {
+        return currentTasks;
+      }
+      final next = [...currentTasks];
+      final idx = originalIndex.clamp(0, next.length);
+      next.insert(idx, restoredTask);
+      return next;
+    }
+
+    if (activeChanged) {
+      // Never auto-resume; clear activeInterval if restoring a task replaces
+      // the current head active task while a timer is unexpectedly running.
+      final future = coordinator.commitBoundary(
+        transform: (current) {
+          final nextTasks = restoreTransform(current.tasks);
+          final nextInterval =
+              AppStateCoordinator.buildValidatedInterval(
+            timer: current.timer,
+            checkpointMs: current.checkpointMs,
+            tasks: nextTasks,
+            taskId: current.activeInterval?.taskId,
+            anchorMs: current.activeInterval?.anchorMs,
+          );
+          return current.copyWith(
+            tasks: nextTasks,
+            activeInterval: () => nextInterval,
+          );
+        },
+      );
+      coordinator.dispatch(future);
+    } else {
+      _commitTasksOnly(restoreTransform);
+    }
 
     _lastDeletedTask = null;
   }
@@ -498,9 +615,9 @@ class TasksNotifier extends Notifier<TasksState> {
         ? math.min(nowMs, timerState.endTimestampMs!)
         : nowMs;
 
-    TasksSnapshot? flushedSnapshot;
+    TaskFlushResult? flushResult;
     if (isCurrentTask && state.hasActiveInterval) {
-      flushedSnapshot = _flushInternal(
+      flushResult = _flushInternal(
         nowMs: cutoffMs,
         maxEndMs: runningPomodoro ? timerState.endTimestampMs : null,
         keepRunning: runningPomodoro,
@@ -516,14 +633,17 @@ class TasksNotifier extends Notifier<TasksState> {
       }
     }
     if (beforeEdit == null) {
-      if (flushedSnapshot != null && runningPomodoro) {
-        ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
-              checkpointMs: cutoffMs,
-              tasksSnapshot: flushedSnapshot,
-              persistTasks: true,
-            );
-      } else {
-        _persist();
+      if (flushResult != null) {
+        if (runningPomodoro) {
+          ref.read(timerProvider.notifier).commitBoundary(
+                checkpointMs: cutoffMs,
+                tasksTransform: flushResult.tasksTransform,
+                activeIntervalTaskId: flushResult.nextActiveTaskId,
+                activeIntervalStartMs: flushResult.nextActiveStartMs,
+              );
+        } else {
+          _commitTasksOnly(flushResult.tasksTransform);
+        }
       }
       return;
     }
@@ -545,6 +665,20 @@ class TasksNotifier extends Notifier<TasksState> {
 
     state = state.copyWith(tasks: updated);
 
+    List<Task> editTransform(List<Task> currentTasks) {
+      final base = flushResult != null
+          ? flushResult.tasksTransform(currentTasks)
+          : currentTasks;
+      return base.map((t) {
+        if (t.id != id) return t;
+        return t.copyWith(
+          title: trimmed,
+          targetMinutes: clampedMinutes,
+          updatedAtMs: () => cutoffMs,
+        );
+      }).toList(growable: false);
+    }
+
     final Settings settings = ref.read<Settings>(settingsProvider);
     final isActiveAfterFlush = state.activeTask?.id == id;
 
@@ -555,6 +689,7 @@ class TasksNotifier extends Notifier<TasksState> {
             nowMs: cutoffMs,
             settings: settings,
             keepRunning: runningPomodoro,
+            priorTasksTransform: editTransform,
           );
           return;
         }
@@ -567,15 +702,15 @@ class TasksNotifier extends Notifier<TasksState> {
       }
     }
 
-    if (flushedSnapshot != null && runningPomodoro) {
-      final snapshot = currentSnapshot(incrementRevision: true);
-      ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
+    if (flushResult != null && runningPomodoro) {
+      ref.read(timerProvider.notifier).commitBoundary(
             checkpointMs: cutoffMs,
-            tasksSnapshot: snapshot,
-            persistTasks: true,
+            tasksTransform: editTransform,
+            activeIntervalTaskId: flushResult.nextActiveTaskId,
+            activeIntervalStartMs: flushResult.nextActiveStartMs,
           );
     } else {
-      _persist();
+      _commitTasksOnly(editTransform);
     }
   }
 
@@ -605,8 +740,9 @@ class TasksNotifier extends Notifier<TasksState> {
         : nowMs;
 
     if (currentTaskChanged && runningPomodoro) {
+      TaskFlushResult? flushResult;
       if (state.hasActiveInterval) {
-        _flushInternal(
+        flushResult = _flushInternal(
           nowMs: cutoffMs,
           maxEndMs: timerState.endTimestampMs,
           keepRunning: false,
@@ -616,36 +752,58 @@ class TasksNotifier extends Notifier<TasksState> {
 
       final pendingAfterFlush = state.pendingTasks;
       final currentIdx = pendingAfterFlush.indexWhere((t) => t.id == draggedId);
-      final updatedTasks = currentIdx == -1
-          ? state.tasks
-          : _applyPriorityReorder(
-              tasks: state.tasks,
-              pending: pendingAfterFlush,
-              oldIndex: currentIdx,
-              newIndex: newIndex.clamp(0, pendingAfterFlush.length - 1),
-              nowMs: cutoffMs,
-            );
+      final priorityUpdates = <String, int>{};
+      final List<Task> updatedTasks;
+      if (currentIdx == -1) {
+        updatedTasks = state.tasks;
+      } else {
+        final reordered = _reorderPending(
+          pending: pendingAfterFlush,
+          oldIndex: currentIdx,
+          newIndex: newIndex.clamp(0, pendingAfterFlush.length - 1),
+        );
+        for (var i = 0; i < reordered.length; i++) {
+          priorityUpdates[reordered[i].id] = i;
+        }
+        updatedTasks = _applyPriorityMap(state.tasks, priorityUpdates, cutoffMs);
+      }
 
       state = state.copyWith(
         tasks: updatedTasks,
         activeIntervalTaskId: () => null,
         activeIntervalStartMs: () => null,
       );
-      _snapshotRevision++;
-      ref.read(timerProvider.notifier).pauseForTaskInterruption();
+
+      List<Task> combinedTransform(List<Task> currentTasks) {
+        final base = flushResult != null
+            ? flushResult.tasksTransform(currentTasks)
+            : currentTasks;
+        return priorityUpdates.isEmpty
+            ? base
+            : _applyPriorityMap(base, priorityUpdates, cutoffMs);
+      }
+
+      ref.read(timerProvider.notifier).pauseForTaskInterruption(
+            cutoffMs: cutoffMs,
+            tasksTransform: combinedTransform,
+          );
       return;
     }
 
-    final updatedTasks = _applyPriorityReorder(
-      tasks: state.tasks,
+    final reordered = _reorderPending(
       pending: pendingBefore,
       oldIndex: oldIndex,
       newIndex: newIndex,
-      nowMs: nowMs,
     );
+    final priorityUpdates = <String, int>{
+      for (var i = 0; i < reordered.length; i++) reordered[i].id: i,
+    };
+    final updatedTasks = _applyPriorityMap(state.tasks, priorityUpdates, nowMs);
 
     state = state.copyWith(tasks: updatedTasks);
-    _persist();
+    _commitTasksOnly(
+      (currentTasks) => _applyPriorityMap(currentTasks, priorityUpdates, nowMs),
+    );
   }
 
   void deleteAllCompleted() {
@@ -654,7 +812,11 @@ class TasksNotifier extends Notifier<TasksState> {
         .toList(growable: false);
 
     state = state.copyWith(tasks: updated);
-    _persist();
+    _commitTasksOnly(
+      (currentTasks) => currentTasks
+          .where((t) => t.status == TaskStatus.active)
+          .toList(growable: false),
+    );
   }
 
   void moveTaskPriority(String id, {required bool moveUp}) {
@@ -668,19 +830,59 @@ class TasksNotifier extends Notifier<TasksState> {
     final t1 = sorted[idx];
     final t2 = sorted[swapIdx];
     final nowMs = ref.read(clockProvider).nowMs();
+    final timerState = ref.read(timerProvider);
+    final runningPomodoro =
+        timerState.running && timerState.mode == TimerMode.pomodoro;
+    final cutoffMs = runningPomodoro && timerState.endTimestampMs != null
+        ? math.min(nowMs, timerState.endTimestampMs!)
+        : nowMs;
 
-    final updated = state.tasks.map((t) {
-      if (t.id == t1.id) {
-        return t.copyWith(priority: t2.priority, updatedAtMs: () => nowMs);
-      }
-      if (t.id == t2.id) {
-        return t.copyWith(priority: t1.priority, updatedAtMs: () => nowMs);
-      }
-      return t;
-    }).toList(growable: false);
+    final headBefore = state.activeTask?.id;
+    final priorityUpdates = <String, int>{
+      t1.id: t2.priority,
+      t2.id: t1.priority,
+    };
+    final simulated = _applyPriorityMap(state.tasks, priorityUpdates, nowMs);
+    final pendingAfter = _pendingTasksFrom(simulated);
+    final headAfter = pendingAfter.isEmpty ? null : pendingAfter.first.id;
+    final headChanged = headBefore != headAfter;
 
-    state = state.copyWith(tasks: updated);
-    _persist();
+    if (headChanged && runningPomodoro) {
+      TaskFlushResult? flushResult;
+      if (state.hasActiveInterval) {
+        flushResult = _flushInternal(
+          nowMs: cutoffMs,
+          maxEndMs: timerState.endTimestampMs,
+          keepRunning: false,
+          persist: false,
+        );
+      }
+
+      final updated = _applyPriorityMap(state.tasks, priorityUpdates, cutoffMs);
+      state = state.copyWith(
+        tasks: updated,
+        activeIntervalTaskId: () => null,
+        activeIntervalStartMs: () => null,
+      );
+
+      List<Task> combinedTransform(List<Task> currentTasks) {
+        final base = flushResult != null
+            ? flushResult.tasksTransform(currentTasks)
+            : currentTasks;
+        return _applyPriorityMap(base, priorityUpdates, cutoffMs);
+      }
+
+      ref.read(timerProvider.notifier).pauseForTaskInterruption(
+            cutoffMs: cutoffMs,
+            tasksTransform: combinedTransform,
+          );
+      return;
+    }
+
+    state = state.copyWith(tasks: simulated);
+    _commitTasksOnly(
+      (currentTasks) => _applyPriorityMap(currentTasks, priorityUpdates, nowMs),
+    );
   }
 
   void _onSettingsChanged(Settings? prev, Settings next) {
@@ -699,9 +901,9 @@ class TasksNotifier extends Notifier<TasksState> {
 
     // Flush any active interval under the previous mode before interpreting the
     // new mode so elapsed time is never credited under the wrong rules.
-    TasksSnapshot? flushedSnapshot;
+    TaskFlushResult? flushResult;
     if (state.hasActiveInterval) {
-      flushedSnapshot = _flushInternal(
+      flushResult = _flushInternal(
         nowMs: cutoffMs,
         maxEndMs: runningPomodoro ? timerState.endTimestampMs : null,
         keepRunning: runningPomodoro,
@@ -719,19 +921,21 @@ class TasksNotifier extends Notifier<TasksState> {
         nowMs: cutoffMs,
         settings: next,
         keepRunning: runningPomodoro,
+        priorTasksTransform: flushResult?.tasksTransform,
       );
       return;
     }
 
-    if (flushedSnapshot != null) {
+    if (flushResult != null) {
       if (runningPomodoro) {
-        ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
+        ref.read(timerProvider.notifier).commitBoundary(
               checkpointMs: cutoffMs,
-              tasksSnapshot: flushedSnapshot,
-              persistTasks: true,
+              tasksTransform: flushResult.tasksTransform,
+              activeIntervalTaskId: flushResult.nextActiveTaskId,
+              activeIntervalStartMs: flushResult.nextActiveStartMs,
             );
       } else {
-        _saveSnapshot(flushedSnapshot);
+        _commitTasksOnly(flushResult.tasksTransform);
       }
     }
 
@@ -755,6 +959,7 @@ class TasksNotifier extends Notifier<TasksState> {
     required int nowMs,
     required Settings settings,
     required bool keepRunning,
+    TasksTransform? priorTasksTransform,
   }) {
     final pending = state.pendingTasks;
     if (pending.isEmpty) return;
@@ -775,28 +980,41 @@ class TasksNotifier extends Notifier<TasksState> {
     );
 
     final shouldRunNext = keepRunning && result.hasActiveTask;
+    final nextTaskId = shouldRunNext ? result.updatedQueue.first.id : null;
+    final nextStartMs = shouldRunNext ? nowMs : null;
+
     state = state.copyWith(
       tasks: updatedTasks,
-      activeIntervalTaskId:
-          () => shouldRunNext ? result.updatedQueue.first.id : null,
-      activeIntervalStartMs: () => shouldRunNext ? nowMs : null,
+      activeIntervalTaskId: () => nextTaskId,
+      activeIntervalStartMs: () => nextStartMs,
     );
 
     _emitExpiryEvents(result.newlyExpiredTaskIds);
 
+    List<Task> combinedTransform(List<Task> currentTasks) {
+      final base = priorTasksTransform != null
+          ? priorTasksTransform(currentTasks)
+          : currentTasks;
+      return _applyQueueResultToTasks(
+        currentTasks: base,
+        result: result,
+        timestampMs: nowMs,
+      );
+    }
+
     if (keepRunning) {
-      final snapshot = currentSnapshot(incrementRevision: true);
-      ref.read(timerProvider.notifier).commitUnifiedCheckpoint(
+      ref.read(timerProvider.notifier).commitBoundary(
             checkpointMs: nowMs,
-            tasksSnapshot: snapshot,
-            persistTasks: true,
+            tasksTransform: combinedTransform,
+            activeIntervalTaskId: nextTaskId,
+            activeIntervalStartMs: nextStartMs,
           );
     } else {
-      _persist();
+      _commitTasksOnly(combinedTransform);
     }
   }
 
-  TasksSnapshot? _flushInternal({
+  TaskFlushResult? _flushInternal({
     required int nowMs,
     required int? maxEndMs,
     required bool keepRunning,
@@ -815,9 +1033,23 @@ class TasksNotifier extends Notifier<TasksState> {
         activeIntervalTaskId: () => null,
         activeIntervalStartMs: () => null,
       );
-      final snapshot = currentSnapshot(incrementRevision: true);
-      if (persist) _saveSnapshot(snapshot);
-      return snapshot;
+      final flushResult = TaskFlushResult(
+        tasksTransform: (currentTasks) => currentTasks,
+        nextActiveTaskId: null,
+        nextActiveStartMs: null,
+      );
+      if (persist) {
+        if (_isPomodoroRunning()) {
+          ref.read(timerProvider.notifier).commitBoundary(
+                checkpointMs: cutoffMs,
+                activeIntervalTaskId: null,
+                activeIntervalStartMs: null,
+              );
+        } else {
+          _commitTasksOnly(flushResult.tasksTransform);
+        }
+      }
+      return flushResult;
     }
 
     final Settings settings =
@@ -860,11 +1092,28 @@ class TasksNotifier extends Notifier<TasksState> {
 
     _emitExpiryEvents(result.newlyExpiredTaskIds);
 
-    final snapshot = currentSnapshot(incrementRevision: true);
+    final flushResult = TaskFlushResult(
+      tasksTransform: (currentTasks) => _applyQueueResultToTasks(
+        currentTasks: currentTasks,
+        result: result,
+        timestampMs: cutoffMs,
+      ),
+      nextActiveTaskId: nextTaskId,
+      nextActiveStartMs: nextStartMs,
+    );
     if (persist) {
-      _saveSnapshot(snapshot);
+      if (_isPomodoroRunning()) {
+        ref.read(timerProvider.notifier).commitBoundary(
+              checkpointMs: cutoffMs,
+              tasksTransform: flushResult.tasksTransform,
+              activeIntervalTaskId: nextTaskId,
+              activeIntervalStartMs: nextStartMs,
+            );
+      } else {
+        _commitTasksOnly(flushResult.tasksTransform);
+      }
     }
-    return snapshot;
+    return flushResult;
   }
 
   void _syncAnchorWithCurrentTimer({required int nowMs}) {
@@ -887,12 +1136,12 @@ class TasksNotifier extends Notifier<TasksState> {
     _expiryRevision++;
   }
 
-  void _persist() {
-    _saveSnapshot(currentSnapshot(incrementRevision: true));
-  }
-
-  void _saveSnapshot(TasksSnapshot snapshot) {
-    ref.read(taskRepositoryProvider).save(snapshot);
+  void _commitTasksOnly(TasksTransform transform) {
+    final coordinator = ref.read(appStateCoordinatorProvider);
+    final future = coordinator.commitTasksOnly(
+      (current) => transform(current.tasks),
+    );
+    coordinator.dispatch(future);
   }
 
   static List<Task> _pendingTasksFrom(List<Task> tasks) {
@@ -936,21 +1185,26 @@ class TasksNotifier extends Notifier<TasksState> {
     }).toList(growable: false);
   }
 
-  static List<Task> _applyPriorityReorder({
-    required List<Task> tasks,
+  static List<Task> _reorderPending({
     required List<Task> pending,
     required int oldIndex,
     required int newIndex,
-    required int nowMs,
   }) {
     final updatedPending = [...pending];
     final item = updatedPending.removeAt(oldIndex);
     updatedPending.insert(newIndex, item);
+    return updatedPending;
+  }
 
+  static List<Task> _applyPriorityMap(
+    List<Task> tasks,
+    Map<String, int> priorityUpdates,
+    int nowMs,
+  ) {
     return tasks.map((t) {
-      final newIdx = updatedPending.indexWhere((p) => p.id == t.id);
-      if (newIdx == -1) return t;
-      return t.copyWith(priority: newIdx, updatedAtMs: () => nowMs);
+      final nextPriority = priorityUpdates[t.id];
+      if (nextPriority == null) return t;
+      return t.copyWith(priority: nextPriority, updatedAtMs: () => nowMs);
     }).toList(growable: false);
   }
 }

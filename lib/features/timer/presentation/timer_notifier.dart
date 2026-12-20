@@ -3,13 +3,13 @@ import 'dart:math' as math;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../shared/providers/app_providers.dart';
-import '../../../shared/recovery/recovery_checkpoint.dart';
+import '../../../shared/recovery/app_state_coordinator.dart';
+import '../../../shared/recovery/persisted_app_state.dart';
 import '../../settings/domain/settings.dart';
 import '../../settings/presentation/settings_notifier.dart';
-import '../../tasks/domain/task_repository.dart';
+import '../../tasks/domain/task.dart';
 import '../../tasks/domain/task_timing.dart';
 import '../../tasks/presentation/tasks_notifier.dart';
-import '../data/timer_repository.dart';
 import '../domain/timer_engine.dart';
 import '../domain/timer_mode.dart';
 import '../domain/timer_state.dart';
@@ -19,20 +19,16 @@ final timerProvider =
 
 class TimerNotifier extends Notifier<TimerState> {
   late TimerEngine _engine;
-  int _snapshotRevision = 0;
-  int _checkpointRevision = 0;
-  int? _lastCheckpointMs;
   int? _pendingTransitionCutoffMs;
+  TasksTransform? _pendingTasksTransform;
 
   @override
   TimerState build() {
-    final recovery = ref.read(coldStartRecoveryProvider);
+    final recovery = ref.read(hydratedAppStateProvider);
     final clock = ref.read(clockProvider);
 
-    _snapshotRevision = recovery.timerSnapshot.snapshotRevision;
-    _checkpointRevision = recovery.checkpointRevision;
-    _lastCheckpointMs = recovery.effectiveCutoffMs;
     _pendingTransitionCutoffMs = null;
+    _pendingTasksTransform = null;
 
     _engine = TimerEngine(
       clock: clock,
@@ -69,12 +65,8 @@ class TimerNotifier extends Notifier<TimerState> {
     });
 
     ref.onDispose(_engine.dispose);
-    return recovery.timerSnapshot.state;
+    return AppStateCoordinator.timerStateFromRecord(recovery.state.timer);
   }
-
-  int get snapshotRevision => _snapshotRevision;
-
-  int get checkpointRevision => _checkpointRevision;
 
   void start() {
     ref.read(tasksProvider.notifier);
@@ -117,84 +109,118 @@ class TimerNotifier extends Notifier<TimerState> {
     _engine.reconcileWithClock();
   }
 
-  void pauseForTaskInterruption() {
+  /// Pauses a running Pomodoro because a task mutation changed or removed the
+  /// active head task.
+  ///
+  /// When [tasksTransform] is provided, the task update and paused timer
+  /// boundary are committed together in one atomic aggregate transaction.
+  void pauseForTaskInterruption({
+    int? cutoffMs,
+    TasksTransform? tasksTransform,
+  }) {
     if (state.running && state.mode == TimerMode.pomodoro) {
+      if (cutoffMs != null) {
+        _pendingTransitionCutoffMs = cutoffMs;
+      }
+      if (tasksTransform != null) {
+        final previous = _pendingTasksTransform;
+        _pendingTasksTransform = previous == null
+            ? tasksTransform
+            : (tasks) => tasksTransform(previous(tasks));
+      }
       _engine.pause();
     }
   }
 
-  /// Persists the task snapshot, timer snapshot, and unified recovery
-  /// checkpoint in strict crash-safe order using a single [checkpointMs].
-  void commitUnifiedCheckpoint({
+  /// Commits a consistent running or paused aggregate boundary transaction
+  /// through [appStateCoordinatorProvider].
+  ///
+  /// When [tasksTransform] is provided, it executes against the latest
+  /// persisted task list inside [AppStateStore]'s lock so unrelated concurrent
+  /// task edits are never overwritten.
+  void commitBoundary({
     required int checkpointMs,
-    required TasksSnapshot tasksSnapshot,
-    bool persistTasks = true,
+    TimerState? timerStateOverride,
+    TasksTransform? tasksTransform,
+    bool preserveActiveInterval = false,
+    String? activeIntervalTaskId,
+    int? activeIntervalStartMs,
   }) {
-    final timerState = state;
-    final int effectiveCheckpointMs;
-    final int? sessionStartMs;
-    final int? sessionEndMs;
-    final int remainingSecondsAtCheckpoint;
-
-    if (timerState.running) {
-      final startMs = timerState.startTimestampMs ?? checkpointMs;
-      final endMs = timerState.endTimestampMs ??
-          (startMs + timerState.remainingSeconds * 1000);
-      sessionStartMs = startMs;
-      sessionEndMs = endMs;
-      effectiveCheckpointMs = checkpointMs < startMs ? startMs : checkpointMs;
-      final diffMs = endMs - effectiveCheckpointMs;
-      remainingSecondsAtCheckpoint = diffMs <= 0 ? 0 : diffMs ~/ 1000;
-    } else {
-      sessionStartMs = null;
-      sessionEndMs = null;
-      effectiveCheckpointMs = checkpointMs < 0 ? 0 : checkpointMs;
-      remainingSecondsAtCheckpoint = timerState.remainingSeconds < 0
-          ? 0
-          : timerState.remainingSeconds;
-    }
-
-    final includeTaskAnchor = timerState.running &&
-        timerState.mode == TimerMode.pomodoro &&
-        tasksSnapshot.activeIntervalTaskId != null &&
-        tasksSnapshot.activeIntervalTaskId!.isNotEmpty &&
-        tasksSnapshot.activeIntervalStartMs != null;
-
-    final nextTimerRev = ++_snapshotRevision;
-    final nextCheckpointRev = ++_checkpointRevision;
-    _lastCheckpointMs = effectiveCheckpointMs;
-
-    final checkpoint = RecoveryCheckpoint(
-      revision: nextCheckpointRev,
-      checkpointMs: effectiveCheckpointMs,
-      timerMode: timerState.mode,
-      timerRunning: timerState.running,
-      cycleCount: timerState.cycleCount,
-      remainingSecondsAtCheckpoint: remainingSecondsAtCheckpoint,
-      sessionStartMs: sessionStartMs,
-      sessionEndMs: sessionEndMs,
-      activeTaskId:
-          includeTaskAnchor ? tasksSnapshot.activeIntervalTaskId : null,
-      activeTaskAnchorMs:
-          includeTaskAnchor ? tasksSnapshot.activeIntervalStartMs : null,
-      taskSnapshotRevision: tasksSnapshot.snapshotRevision,
-      timerSnapshotRevision: nextTimerRev,
+    final coordinator = ref.read(appStateCoordinatorProvider);
+    final timerState = timerStateOverride ?? state;
+    final timerRecord = AppStateCoordinator.timerRecordFromState(
+      timerState,
+      fallbackStartMs: checkpointMs,
     );
 
-    ref.read(checkpointCommitterProvider).commit(
-          tasksSnapshot: tasksSnapshot,
-          timerSnapshot: TimerSnapshot(
-            state: timerState,
-            snapshotRevision: nextTimerRev,
-          ),
-          checkpoint: checkpoint,
-          persistTasks: persistTasks,
+    final int? effectiveCheckpointMs;
+    if (timerRecord.isRunning) {
+      final startMs = timerRecord.sessionStartMs!;
+      effectiveCheckpointMs = checkpointMs < startMs ? startMs : checkpointMs;
+    } else {
+      effectiveCheckpointMs = null;
+    }
+
+    final prevScheduledCheckpointMs = coordinator.lastCheckpointMs;
+    coordinator.noteScheduledCheckpointMs(effectiveCheckpointMs);
+
+    final future = coordinator.commitBoundary(
+      transform: (current) {
+        final nextTasks =
+            tasksTransform != null ? tasksTransform(current.tasks) : current.tasks;
+
+        final ActiveIntervalRecord? nextInterval;
+        if (!timerRecord.isRunning || timerRecord.mode != TimerMode.pomodoro) {
+          nextInterval = null;
+        } else if (preserveActiveInterval) {
+          nextInterval = AppStateCoordinator.buildValidatedInterval(
+            timer: timerRecord,
+            checkpointMs: effectiveCheckpointMs,
+            tasks: nextTasks,
+            taskId: current.activeInterval?.taskId,
+            anchorMs: current.activeInterval?.anchorMs,
+          );
+        } else {
+          nextInterval = AppStateCoordinator.buildValidatedInterval(
+            timer: timerRecord,
+            checkpointMs: effectiveCheckpointMs,
+            tasks: nextTasks,
+            taskId: activeIntervalTaskId,
+            anchorMs: activeIntervalStartMs,
+          );
+        }
+
+        return PersistedAppState(
+          schemaVersion: PersistedAppState.currentSchemaVersion,
+          revision: current.revision,
+          checkpointMs: effectiveCheckpointMs,
+          tasks: nextTasks,
+          activeInterval: nextInterval,
+          timer: timerRecord,
         );
+      },
+    );
+
+    coordinator.dispatch(
+      future.catchError((Object error) {
+        if (coordinator.lastCheckpointMs == effectiveCheckpointMs) {
+          coordinator.noteScheduledCheckpointMs(prevScheduledCheckpointMs);
+        }
+        throw error;
+      }),
+    );
   }
 
   void _onEngineStateChanged(TimerState nextState) {
     final prevState = state;
     final justStarted = nextState.running && !prevState.running;
+    final cycleChangedWhileRunning = nextState.running &&
+        prevState.running &&
+        nextState.cycleCount != prevState.cycleCount &&
+        nextState.mode == prevState.mode &&
+        nextState.startTimestampMs == prevState.startTimestampMs &&
+        nextState.endTimestampMs == prevState.endTimestampMs;
+
     final shouldPersist = nextState.mode != prevState.mode ||
         nextState.running != prevState.running ||
         nextState.cycleCount != prevState.cycleCount ||
@@ -207,26 +233,26 @@ class TimerNotifier extends Notifier<TimerState> {
       return;
     }
 
+    final coordinator = ref.read(appStateCoordinatorProvider);
     final tasksNotifier = ref.read(tasksProvider.notifier);
 
     if (justStarted) {
       final startMs =
           nextState.startTimestampMs ?? ref.read(clockProvider).nowMs();
       if (nextState.mode == TimerMode.pomodoro) {
-        final tasksSnapshot = tasksNotifier.startActiveInterval(
-          atMs: startMs,
-          persist: false,
-        );
-        commitUnifiedCheckpoint(
+        final started = tasksNotifier.startActiveInterval(atMs: startMs);
+        commitBoundary(
           checkpointMs: startMs,
-          tasksSnapshot: tasksSnapshot,
-          persistTasks: true,
+          timerStateOverride: nextState,
+          activeIntervalTaskId: started.taskId,
+          activeIntervalStartMs: started.anchorMs,
         );
       } else {
-        commitUnifiedCheckpoint(
+        commitBoundary(
           checkpointMs: startMs,
-          tasksSnapshot: tasksNotifier.currentSnapshot(),
-          persistTasks: false,
+          timerStateOverride: nextState,
+          activeIntervalTaskId: null,
+          activeIntervalStartMs: null,
         );
       }
       return;
@@ -235,28 +261,43 @@ class TimerNotifier extends Notifier<TimerState> {
     if (!nextState.running) {
       final cutoffMs =
           _pendingTransitionCutoffMs ?? ref.read(clockProvider).nowMs();
+      final pendingTransform = _pendingTasksTransform;
       _pendingTransitionCutoffMs = null;
-      commitUnifiedCheckpoint(
+      _pendingTasksTransform = null;
+
+      commitBoundary(
         checkpointMs: cutoffMs,
-        tasksSnapshot: tasksNotifier.currentSnapshot(),
-        persistTasks: true,
+        timerStateOverride: nextState,
+        tasksTransform: pendingTransform,
+        activeIntervalTaskId: null,
+        activeIntervalStartMs: null,
       );
       return;
     }
 
-    // Running state mutated without restarting (e.g., cycleCount reset).
-    // Preserve the last flushed boundary so un-flushed task time is not
-    // prematurely credited on crash recovery.
+    if (cycleChangedWhileRunning) {
+      // Preserve current tasks, activeInterval, and checkpointMs so un-flushed
+      // task time is never prematurely credited.
+      final future = coordinator.commitTimerOnly((current) {
+        return current.timer.copyWith(cycleCount: nextState.cycleCount);
+      });
+      coordinator.dispatch(future);
+      return;
+    }
+
+    // Other running state mutation without restarting: keep the existing
+    // checkpointMs and activeInterval intact.
     final startMs =
         nextState.startTimestampMs ?? ref.read(clockProvider).nowMs();
     final safeCheckpointMs =
-        _lastCheckpointMs != null && _lastCheckpointMs! >= startMs
-            ? _lastCheckpointMs!
+        coordinator.lastCheckpointMs != null &&
+                coordinator.lastCheckpointMs! >= startMs
+            ? coordinator.lastCheckpointMs!
             : startMs;
-    commitUnifiedCheckpoint(
+    commitBoundary(
       checkpointMs: safeCheckpointMs,
-      tasksSnapshot: tasksNotifier.currentSnapshot(),
-      persistTasks: false,
+      timerStateOverride: nextState,
+      preserveActiveInterval: true,
     );
   }
 
@@ -268,26 +309,35 @@ class TimerNotifier extends Notifier<TimerState> {
 
     if (clearInterval) {
       _pendingTransitionCutoffMs = cutoffMs;
-      tasksNotifier.flushActiveInterval(
+      final flushResult = tasksNotifier.flushActiveInterval(
         maxEndMs: endTimestampMs,
         keepRunning: false,
         overrideNowMs: cutoffMs,
         persist: false,
       );
+      if (flushResult != null) {
+        final previous = _pendingTasksTransform;
+        _pendingTasksTransform = previous == null
+            ? flushResult.tasksTransform
+            : (tasks) => flushResult.tasksTransform(previous(tasks));
+      }
       return;
     }
 
-    final updatedSnapshot = tasksNotifier.flushActiveInterval(
+    final flushResult = tasksNotifier.flushActiveInterval(
       maxEndMs: endTimestampMs,
       keepRunning: true,
       overrideNowMs: cutoffMs,
       persist: false,
     );
-    if (updatedSnapshot != null || _lastCheckpointMs != cutoffMs) {
-      commitUnifiedCheckpoint(
+    final coordinator = ref.read(appStateCoordinatorProvider);
+    if (flushResult != null || coordinator.lastCheckpointMs != cutoffMs) {
+      commitBoundary(
         checkpointMs: cutoffMs,
-        tasksSnapshot: updatedSnapshot ?? tasksNotifier.currentSnapshot(),
-        persistTasks: updatedSnapshot != null,
+        tasksTransform: flushResult?.tasksTransform,
+        preserveActiveInterval: flushResult == null,
+        activeIntervalTaskId: flushResult?.nextActiveTaskId,
+        activeIntervalStartMs: flushResult?.nextActiveStartMs,
       );
     }
   }
@@ -307,20 +357,26 @@ class TimerNotifier extends Notifier<TimerState> {
       return;
     }
 
-    // Even with an empty task queue, advance the unified checkpoint every 30s
+    // Even with an empty task queue, advance the aggregate checkpoint every 30s
     // so cold-start timer recovery remains bounded to one checkpoint interval.
     final nowMs = ref.read(clockProvider).nowMs();
     final cutoffMs = state.endTimestampMs != null
         ? math.min(nowMs, state.endTimestampMs!)
         : nowMs;
-    final anchorMs = _lastCheckpointMs ?? state.startTimestampMs ?? cutoffMs;
+    final coordinator = ref.read(appStateCoordinatorProvider);
+    final anchorMs =
+        coordinator.lastCheckpointMs ?? state.startTimestampMs ?? cutoffMs;
     if (TaskTiming.computeElapsedMs(anchorMs: anchorMs, nowMs: cutoffMs) >=
         TasksNotifier.checkpointIntervalMs) {
-      commitUnifiedCheckpoint(
+      commitBoundary(
         checkpointMs: cutoffMs,
-        tasksSnapshot: ref.read(tasksProvider.notifier).currentSnapshot(),
-        persistTasks: false,
+        activeIntervalTaskId: null,
+        activeIntervalStartMs: null,
       );
     }
   }
 }
+
+/// Pure function transforming the latest persisted task list inside
+/// [AppStateStore]'s lock.
+typedef TasksTransform = List<Task> Function(List<Task> currentTasks);

@@ -14,6 +14,8 @@ import 'package:tawt/features/timer/domain/timer_mode.dart';
 import 'package:tawt/features/timer/domain/timer_state.dart';
 import 'package:tawt/features/timer/presentation/timer_notifier.dart';
 import 'package:tawt/shared/providers/app_providers.dart';
+import 'package:tawt/shared/recovery/app_state_store.dart';
+import 'package:tawt/shared/recovery/persisted_app_state.dart';
 import 'package:tawt/shared/recovery/recovery_checkpoint.dart';
 import 'package:tawt/shared/services/clock.dart';
 import 'package:tawt/shared/services/notification_service.dart';
@@ -137,6 +139,30 @@ Task _sampleTask({
   );
 }
 
+class _CountingKeyValueBackend implements KeyValueStorageBackend {
+  _CountingKeyValueBackend(this._inner);
+
+  final KeyValueStorageBackend _inner;
+  final List<String> writtenKeys = <String>[];
+
+  int writesTo(String key) => writtenKeys.where((k) => k == key).length;
+
+  PersistedAppState? readAggregate() {
+    final raw = _inner.readString(PersistedAppState.storageKey);
+    if (raw == null) return null;
+    return PersistedAppState.tryFromJson(jsonDecode(raw));
+  }
+
+  @override
+  String? readString(String key) => _inner.readString(key);
+
+  @override
+  Future<bool> writeString(String key, String value) {
+    writtenKeys.add(key);
+    return _inner.writeString(key, value);
+  }
+}
+
 Future<
     ({
       ProviderContainer container,
@@ -146,6 +172,7 @@ Future<
       _RecordingTaskRepository taskRepo,
       _RecordingTimerRepository timerRepo,
       _RecordingCheckpointRepository checkpointRepo,
+      _CountingKeyValueBackend backend,
     })> _createEnv({
   Map<String, Object> initialPrefs = const {},
   DateTime? initialTime,
@@ -162,6 +189,7 @@ Future<
     SharedPrefsRecoveryCheckpointRepository(prefs),
     events,
   );
+  final backend = _CountingKeyValueBackend(SharedPrefsKeyValueBackend(prefs));
 
   final container = ProviderContainer(
     overrides: [
@@ -170,6 +198,7 @@ Future<
       taskRepositoryProvider.overrideWithValue(taskRepo),
       timerRepositoryProvider.overrideWithValue(timerRepo),
       recoveryCheckpointRepositoryProvider.overrideWithValue(checkpointRepo),
+      keyValueStorageBackendProvider.overrideWithValue(backend),
       notificationServiceProvider
           .overrideWithValue(const NoopNotificationService()),
       soundServiceProvider.overrideWithValue(const NoopSoundService()),
@@ -185,6 +214,7 @@ Future<
     taskRepo: taskRepo,
     timerRepo: timerRepo,
     checkpointRepo: checkpointRepo,
+    backend: backend,
   );
 }
 
@@ -906,25 +936,30 @@ void main() {
       expect(tasks.hasActiveInterval, isFalse);
 
       await _flushMicrotasks();
-      expect(env.checkpointRepo.load()?.timerRunning, isFalse);
+      expect(env.backend.readAggregate()?.timer.isRunning, isFalse);
+      expect(env.taskRepo.saveCount, 0);
+      expect(env.timerRepo.saveCount, 0);
+      expect(env.checkpointRepo.saveCount, 0);
     });
 
-    test('empty-queue Pomodoro advances unified checkpoint every 30s and survives cold start conservatively', () async {
+    test('empty-queue Pomodoro advances aggregate checkpoint every 30s and survives cold start conservatively', () async {
       final env = await _createEnv();
       final timer = env.container.read(timerProvider.notifier);
 
       timer.start();
       await _flushMicrotasks();
       final startMs = env.clock.nowMs();
-      expect(env.checkpointRepo.load()?.checkpointMs, startMs);
-      final countAfterStart = env.checkpointRepo.saveCount;
+      expect(env.backend.readAggregate()?.checkpointMs, startMs);
+      final countAfterStart =
+          env.backend.writesTo(PersistedAppState.storageKey);
 
       env.clock.advance(const Duration(seconds: 20));
       timer.reconcileWithClock();
       await _flushMicrotasks();
-      // Resume explicitly advances the unified checkpoint
-      expect(env.checkpointRepo.load()?.checkpointMs, startMs + 20000);
-      final countAfterResume = env.checkpointRepo.saveCount;
+      // Resume explicitly advances the aggregate checkpoint
+      expect(env.backend.readAggregate()?.checkpointMs, startMs + 20000);
+      final countAfterResume =
+          env.backend.writesTo(PersistedAppState.storageKey);
       expect(countAfterResume, greaterThan(countAfterStart));
       // Ordinary backgrounding must NOT pause the timer
       expect(env.container.read(timerProvider).running, isTrue);
@@ -932,7 +967,13 @@ void main() {
       // Repeated resume at same timestamp does not double-write
       timer.reconcileWithClock();
       await _flushMicrotasks();
-      expect(env.checkpointRepo.saveCount, countAfterResume);
+      expect(
+        env.backend.writesTo(PersistedAppState.storageKey),
+        countAfterResume,
+      );
+      expect(env.taskRepo.saveCount, 0);
+      expect(env.timerRepo.saveCount, 0);
+      expect(env.checkpointRepo.saveCount, 0);
 
       // Simulate unexpected termination 5 minutes later with no further checkpoint
       final secondContainer = ProviderContainer(
@@ -967,21 +1008,28 @@ void main() {
       final endMs = env.container.read(timerProvider).endTimestampMs;
 
       // Under 30s: no checkpoint write
-      final cpSavesAtStart = env.checkpointRepo.saveCount;
+      final writesAtStart = env.backend.writesTo(PersistedAppState.storageKey);
       env.clock.advance(const Duration(seconds: 29));
       tasks.checkpointIfDue(maxEndMs: endMs);
       await _flushMicrotasks();
-      expect(env.checkpointRepo.saveCount, cpSavesAtStart);
+      expect(
+        env.backend.writesTo(PersistedAppState.storageKey),
+        writesAtStart,
+      );
 
-      // At 30s: unified commit writes task -> timer -> checkpoint
+      // At 30s: single atomic aggregate commit to tawt-state-v2 (zero legacy writes)
       env.events.clear();
       env.clock.advance(const Duration(seconds: 1));
       tasks.checkpointIfDue(maxEndMs: endMs);
       await _flushMicrotasks();
-      expect(env.events.length, 3);
-      expect(env.events[0], startsWith('task:'));
-      expect(env.events[1], startsWith('timer:'));
-      expect(env.events[2], startsWith('checkpoint:'));
+      expect(
+        env.backend.writesTo(PersistedAppState.storageKey),
+        writesAtStart + 1,
+      );
+      expect(env.events, isEmpty);
+      expect(env.taskRepo.saveCount, 0);
+      expect(env.timerRepo.saveCount, 0);
+      expect(env.checkpointRepo.saveCount, 0);
 
       // Process dies 4 minutes later without flushing: cold start recovers to 30s only
       final secondContainer = ProviderContainer(
