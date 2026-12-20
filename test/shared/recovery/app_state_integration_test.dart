@@ -144,6 +144,18 @@ PersistedAppState? _readAggregate(_TestBackend backend) {
   return PersistedAppState.tryFromJson(jsonDecode(raw));
 }
 
+class _RecordingSoundService implements SoundService {
+  int chimeCount = 0;
+
+  @override
+  Future<void> playCompletionChime() async {
+    chimeCount++;
+  }
+
+  @override
+  void dispose() {}
+}
+
 Future<
     ({
       ProviderContainer container,
@@ -158,6 +170,7 @@ Future<
   DateTime? initialTime,
   _TestBackend? backendOverride,
   NotificationService? notificationServiceOverride,
+  SoundService? soundServiceOverride,
   AppStatePersistErrorCallback? onPersistError,
 }) async {
   SharedPreferences.setMockInitialValues(initialPrefs);
@@ -181,7 +194,9 @@ Future<
       notificationServiceProvider.overrideWithValue(
         notificationServiceOverride ?? const NoopNotificationService(),
       ),
-      soundServiceProvider.overrideWithValue(const NoopSoundService()),
+      soundServiceProvider.overrideWithValue(
+        soundServiceOverride ?? const NoopSoundService(),
+      ),
     ],
   );
   addTearDown(container.dispose);
@@ -290,9 +305,10 @@ void main() {
       expect(envRestart.backend.writesTo(PersistedAppState.storageKey), 0);
     });
 
-    test('expired running session recovers paused at 00:00 and Play does not auto-skip in Chunk 2', () async {
+    test('expired running session recovers paused at 00:00 and Play transitions like Skip', () async {
       final startMs = DateTime.utc(2026, 1, 1, 12, 0, 0).millisecondsSinceEpoch;
       final endMs = startMs + 5 * 60000;
+      final sounds = _RecordingSoundService();
 
       final expiredAggregate = PersistedAppState(
         revision: 2,
@@ -313,23 +329,43 @@ void main() {
         initialBackendData: {
           PersistedAppState.storageKey: jsonEncode(expiredAggregate.toJson()),
         },
+        soundServiceOverride: sounds,
       );
 
       final timer = env.container.read(timerProvider);
       final tasks = env.container.read(tasksProvider);
+      await env.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
       expect(timer.running, isFalse);
       expect(timer.mode, TimerMode.pomodoro);
       expect(timer.cycleCount, 2);
       expect(timer.remainingSeconds, 0);
       expect(tasks.tasks.single.focusedMs, 5 * 60000);
       expect(tasks.hasActiveInterval, isFalse);
+      expect(sounds.chimeCount, 0);
 
-      // Chunk 2 boundary: Play on paused 00:00 keeps session paused at 00:00.
+      // Phase 1C-BG Chunk 3: explicit Play at 00:00 performs the Skip transition.
       env.container.read(timerProvider.notifier).start();
       await _flushAsync();
-      expect(env.container.read(timerProvider).running, isFalse);
-      expect(env.container.read(timerProvider).mode, TimerMode.pomodoro);
-      expect(env.container.read(timerProvider).remainingSeconds, 0);
+
+      final transitioned = env.container.read(timerProvider);
+      expect(transitioned.running, isFalse);
+      expect(transitioned.mode, TimerMode.shortBreak);
+      expect(transitioned.cycleCount, 2);
+      expect(transitioned.remainingSeconds, const Settings().shortBreakLength * 60);
+      expect(env.container.read(tasksProvider).hasActiveInterval, isFalse);
+      expect(sounds.chimeCount, 0);
+
+      final persisted = _readAggregate(env.backend)!;
+      expect(persisted.timer.mode, TimerMode.shortBreak);
+      expect(persisted.timer.isRunning, isFalse);
+      expect(persisted.timer.cycleCount, 2);
+      expect(
+        persisted.timer.remainingSeconds,
+        const Settings().shortBreakLength * 60,
+      );
+      expect(persisted.activeInterval, isNull);
     });
 
     test('legacy migration writes v2 aggregate and leaves legacy keys untouched', () async {
@@ -1028,6 +1064,542 @@ void main() {
         remainingBeforeCommit,
       );
       expect(_readAggregate(env.backend)?.tasks.single.focusedMs, 30000);
+    });
+  });
+
+  group('Phase 1C-BG Chunk 3: crash-consistency and expired-session continuation', () {
+    test('crash after committed boundary never credits the same interval twice', () async {
+      final env1 = await _createEnv();
+      final tasks1 = env1.container.read(tasksProvider.notifier);
+      final timer1 = env1.container.read(timerProvider.notifier);
+
+      tasks1.addTask(title: 'Work', targetMinutes: 25);
+      await _flushAsync();
+
+      timer1.start();
+      await _flushAsync();
+      env1.clock.advance(const Duration(seconds: 45));
+      timer1.pause();
+      await _flushAsync();
+
+      // Snapshot persisted bytes and simulate process restart with a fresh container.
+      final diskAfterPause = Map<String, String>.from(env1.backend.data);
+      final env2 = await _createEnv(
+        backendOverride: _TestBackend(diskAfterPause),
+        initialTime: env1.clock.now().add(const Duration(minutes: 5)),
+      );
+      final timer2 = env2.container.read(timerProvider);
+      final tasks2 = env2.container.read(tasksProvider);
+      await env2.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env2.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.cleanPaused,
+      );
+      expect(timer2.running, isFalse);
+      expect(timer2.remainingSeconds, 25 * 60 - 45);
+      expect(tasks2.tasks.single.focusedMs, 45000);
+      expect(tasks2.hasActiveInterval, isFalse);
+      expect(env2.backend.writesTo(PersistedAppState.storageKey), 0);
+      _expectNoLegacyWrites(env2.backend);
+    });
+
+    test('crash after persisted checkpoint uses committed checkpoint and stays idempotent', () async {
+      final env1 = await _createEnv();
+      final tasks1 = env1.container.read(tasksProvider.notifier);
+      final timer1 = env1.container.read(timerProvider.notifier);
+
+      tasks1.addTask(title: 'Deep work', targetMinutes: 25);
+      await _flushAsync();
+      timer1.start();
+      await _flushAsync();
+
+      env1.clock.advance(const Duration(seconds: 30));
+      tasks1.checkpointIfDue(
+        maxEndMs: env1.container.read(timerProvider).endTimestampMs,
+      );
+      await _flushAsync();
+
+      // First restart recovers from the persisted checkpoint (no extra focus beyond 30s).
+      final diskAfterCheckpoint = Map<String, String>.from(env1.backend.data);
+      final env2 = await _createEnv(
+        backendOverride: _TestBackend(diskAfterCheckpoint),
+        initialTime: env1.clock.now().add(const Duration(minutes: 10)),
+      );
+      final timer2 = env2.container.read(timerProvider);
+      final tasks2 = env2.container.read(tasksProvider);
+      await env2.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env2.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.recoveredFromRunningAggregate,
+      );
+      expect(timer2.running, isFalse);
+      expect(timer2.remainingSeconds, 25 * 60 - 30);
+      expect(tasks2.tasks.single.focusedMs, 30000);
+      expect(tasks2.hasActiveInterval, isFalse);
+      expect(env2.backend.writesTo(PersistedAppState.storageKey), 1);
+
+      // Second restart reads cleanPaused and makes zero writes or focus additions.
+      final diskAfterRecovery = Map<String, String>.from(env2.backend.data);
+      final env3 = await _createEnv(
+        backendOverride: _TestBackend(diskAfterRecovery),
+        initialTime: env1.clock.now().add(const Duration(hours: 1)),
+      );
+      final timer3 = env3.container.read(timerProvider);
+      final tasks3 = env3.container.read(tasksProvider);
+      await env3.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env3.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.cleanPaused,
+      );
+      expect(timer3.running, isFalse);
+      expect(timer3.remainingSeconds, 25 * 60 - 30);
+      expect(tasks3.tasks.single.focusedMs, 30000);
+      expect(env3.backend.writesTo(PersistedAppState.storageKey), 0);
+    });
+
+    test('crash before checkpoint write settles recovers previous committed aggregate only', () async {
+      final env1 = await _createEnv();
+      final tasks1 = env1.container.read(tasksProvider.notifier);
+      final timer1 = env1.container.read(timerProvider.notifier);
+
+      tasks1.addTask(title: 'Task', targetMinutes: 25);
+      await _flushAsync();
+      final taskId = env1.container.read(tasksProvider).activeTask!.id;
+      timer1.start();
+      await _flushAsync();
+
+      // Block the checkpoint write so disk still holds the pre-checkpoint aggregate.
+      final gate = Completer<void>();
+      env1.backend.writeGate = gate;
+      env1.clock.advance(const Duration(seconds: 30));
+      tasks1.checkpointIfDue(
+        maxEndMs: env1.container.read(timerProvider).endTimestampMs,
+      );
+      await _flushAsync();
+
+      // In-memory state optimistically advanced, while disk did not.
+      expect(env1.container.read(tasksProvider).tasks.single.focusedMs, 30000);
+      final diskBeforeCrash = Map<String, String>.from(env1.backend.data);
+
+      // Fresh container after simulated OS kill must ignore uncommitted in-memory state.
+      final env2 = await _createEnv(
+        backendOverride: _TestBackend(diskBeforeCrash),
+      );
+      final timer2 = env2.container.read(timerProvider);
+      final tasks2 = env2.container.read(tasksProvider);
+      await env2.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env2.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.recoveredFromRunningAggregate,
+      );
+      expect(timer2.running, isFalse);
+      expect(timer2.remainingSeconds, 25 * 60);
+      expect(tasks2.tasks.single.id, taskId);
+      expect(tasks2.tasks.single.focusedMs, 0);
+      expect(tasks2.hasActiveInterval, isFalse);
+
+      // Release env1's gate cleanly so no async operation hangs in teardown.
+      env1.backend.writeGate = null;
+      env1.backend.returnFalseOnWrite = true;
+      gate.complete();
+      await _flushAsync();
+    });
+
+    test('crash after failed task-only write recovers previously committed task data', () async {
+      final env1 = await _createEnv();
+      final tasks1 = env1.container.read(tasksProvider.notifier);
+
+      tasks1.addTask(title: 'Committed', targetMinutes: 25);
+      await _flushAsync();
+      final id = env1.container.read(tasksProvider).tasks.single.id;
+
+      env1.backend.returnFalseOnWrite = true;
+      tasks1.editTask(id, 'Lost edit', 40);
+      tasks1.addTask(title: 'Lost task', targetMinutes: 10);
+      await _flushAsync();
+
+      final env2 = await _createEnv(
+        backendOverride: _TestBackend(Map<String, String>.from(env1.backend.data)),
+      );
+      final tasks2 = env2.container.read(tasksProvider);
+      await env2.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(tasks2.tasks, hasLength(1));
+      expect(tasks2.tasks.single.id, id);
+      expect(tasks2.tasks.single.title, 'Committed');
+      expect(tasks2.tasks.single.targetMinutes, 25);
+      _expectNoLegacyWrites(env2.backend);
+    });
+
+    test('crash after failed timer-boundary write recovers previously committed timer, task, and interval', () async {
+      final env1 = await _createEnv();
+      final tasks1 = env1.container.read(tasksProvider.notifier);
+      final timer1 = env1.container.read(timerProvider.notifier);
+
+      tasks1.addTask(title: 'Running task', targetMinutes: 25);
+      await _flushAsync();
+      final taskId = env1.container.read(tasksProvider).activeTask!.id;
+      timer1.start();
+      await _flushAsync();
+      final startMs = env1.clock.nowMs();
+
+      // Fail pause boundary write and immediately simulate process restart.
+      env1.clock.advance(const Duration(seconds: 20));
+      env1.backend.returnFalseOnWrite = true;
+      timer1.pause();
+      await _flushAsync();
+
+      final diskState = _readAggregate(env1.backend)!;
+      expect(diskState.timer.isRunning, isTrue);
+      expect(diskState.activeInterval?.taskId, taskId);
+      expect(diskState.activeInterval?.anchorMs, startMs);
+      expect(diskState.checkpointMs, startMs);
+
+      final env2 = await _createEnv(
+        backendOverride: _TestBackend(Map<String, String>.from(env1.backend.data)),
+      );
+      final timer2 = env2.container.read(timerProvider);
+      final tasks2 = env2.container.read(tasksProvider);
+      await env2.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env2.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.recoveredFromRunningAggregate,
+      );
+      expect(env2.coordinator.recoveryResolution?.effectiveCutoffMs, startMs);
+      expect(timer2.running, isFalse);
+      expect(timer2.remainingSeconds, 25 * 60);
+      expect(tasks2.tasks.single.focusedMs, 0);
+      expect(tasks2.hasActiveInterval, isFalse);
+      _expectNoLegacyWrites(env2.backend);
+    });
+
+    test('repeated cold-start recovery runs once and stays completely idempotent', () async {
+      final startMs = DateTime.utc(2026, 1, 1, 12, 0, 0).millisecondsSinceEpoch;
+      final running = PersistedAppState(
+        revision: 3,
+        checkpointMs: startMs + 90000,
+        tasks: [_task(id: 't1', focusedMs: 15000, targetMinutes: 25)],
+        activeInterval: ActiveIntervalRecord(taskId: 't1', anchorMs: startMs),
+        timer: PersistedTimerRecord(
+          mode: TimerMode.pomodoro,
+          isRunning: true,
+          cycleCount: 1,
+          remainingSeconds: 25 * 60,
+          sessionStartMs: startMs,
+          sessionEndMs: startMs + 25 * 60000,
+        ),
+      );
+      final rawInitial = {
+        PersistedAppState.storageKey: jsonEncode(running.toJson()),
+      };
+
+      final env1 = await _createEnv(initialBackendData: rawInitial);
+      final t1 = env1.container.read(timerProvider);
+      final k1 = env1.container.read(tasksProvider);
+      await env1.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env1.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.recoveredFromRunningAggregate,
+      );
+      expect(t1.running, isFalse);
+      expect(t1.remainingSeconds, 25 * 60 - 90);
+      expect(t1.cycleCount, 1);
+      expect(k1.tasks.single.focusedMs, 105000);
+      expect(env1.backend.writesTo(PersistedAppState.storageKey), 1);
+
+      final env2 = await _createEnv(
+        backendOverride: _TestBackend(Map<String, String>.from(env1.backend.data)),
+      );
+      final t2 = env2.container.read(timerProvider);
+      final k2 = env2.container.read(tasksProvider);
+      await env2.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env2.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.cleanPaused,
+      );
+      expect(t2, t1);
+      expect(k2.tasks.single.focusedMs, 105000);
+      expect(env2.backend.writesTo(PersistedAppState.storageKey), 0);
+    });
+
+    test('expired Pomodoro recovers silently at 00:00 and Play transitions once and persists across restart', () async {
+      final startMs = DateTime.utc(2026, 1, 1, 12, 0, 0).millisecondsSinceEpoch;
+      final endMs = startMs + 25 * 60000;
+      final sounds = _RecordingSoundService();
+
+      final expired = PersistedAppState(
+        revision: 4,
+        checkpointMs: endMs + 120000, // 2m past end
+        tasks: [_task(id: 't1', focusedMs: 0, targetMinutes: 60)],
+        activeInterval: ActiveIntervalRecord(taskId: 't1', anchorMs: startMs),
+        timer: PersistedTimerRecord(
+          mode: TimerMode.pomodoro,
+          isRunning: true,
+          cycleCount: 3, // Next break should be Long Break
+          remainingSeconds: 15,
+          sessionStartMs: startMs,
+          sessionEndMs: endMs,
+        ),
+      );
+
+      final env1 = await _createEnv(
+        initialBackendData: {
+          PersistedAppState.storageKey: jsonEncode(expired.toJson()),
+        },
+        soundServiceOverride: sounds,
+      );
+      final timer1 = env1.container.read(timerProvider);
+      final tasks1 = env1.container.read(tasksProvider);
+      await env1.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(timer1.running, isFalse);
+      expect(timer1.mode, TimerMode.pomodoro);
+      expect(timer1.cycleCount, 3);
+      expect(timer1.remainingSeconds, 0);
+      expect(tasks1.tasks.single.focusedMs, 25 * 60000); // capped at sessionEndMs
+      expect(tasks1.hasActiveInterval, isFalse);
+      expect(sounds.chimeCount, 0);
+
+      // Explicit Play transitions once to Long Break without chime or cycle bump.
+      env1.container.read(timerProvider.notifier).start();
+      await _flushAsync();
+
+      final afterPlay = env1.container.read(timerProvider);
+      expect(afterPlay.mode, TimerMode.longBreak);
+      expect(afterPlay.remainingSeconds, const Settings().longBreakLength * 60);
+      expect(afterPlay.running, isFalse);
+      expect(afterPlay.cycleCount, 3);
+      expect(sounds.chimeCount, 0);
+
+      // Restarting after the transition preserves the transitioned paused Long Break.
+      final env2 = await _createEnv(
+        backendOverride: _TestBackend(Map<String, String>.from(env1.backend.data)),
+      );
+      final timer2 = env2.container.read(timerProvider);
+      await env2.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env2.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.cleanPaused,
+      );
+      expect(timer2, afterPlay);
+      expect(env2.backend.writesTo(PersistedAppState.storageKey), 0);
+    });
+
+    test('expired Pomodoro with autoStartBreak starts the transitioned non-zero break on explicit Play', () async {
+      final startMs = DateTime.utc(2026, 1, 1, 12, 0, 0).millisecondsSinceEpoch;
+      final endMs = startMs + 25 * 60000;
+      final sounds = _RecordingSoundService();
+
+      final expired = PersistedAppState(
+        revision: 1,
+        checkpointMs: endMs + 30000,
+        tasks: [_task(id: 't1', focusedMs: 0, targetMinutes: 25)],
+        activeInterval: ActiveIntervalRecord(taskId: 't1', anchorMs: startMs),
+        timer: PersistedTimerRecord(
+          mode: TimerMode.pomodoro,
+          isRunning: true,
+          cycleCount: 0,
+          remainingSeconds: 0,
+          sessionStartMs: startMs,
+          sessionEndMs: endMs,
+        ),
+      );
+
+      final env = await _createEnv(
+        initialBackendData: {
+          PersistedAppState.storageKey: jsonEncode(expired.toJson()),
+        },
+        soundServiceOverride: sounds,
+      );
+      env.container.read(settingsProvider.notifier).updateSettings(
+            autoStartBreak: true,
+          );
+      env.container.read(timerProvider);
+      await env.coordinator.hydrate(settings: env.container.read(settingsProvider));
+      await _flushAsync();
+
+      // Recovery itself stays paused at 00:00 even with autoStartBreak enabled.
+      expect(env.container.read(timerProvider).running, isFalse);
+      expect(env.container.read(timerProvider).mode, TimerMode.pomodoro);
+      expect(env.container.read(timerProvider).remainingSeconds, 0);
+      expect(sounds.chimeCount, 0);
+
+      // Explicit Play transitions to Short Break and honors autoStartBreak on it.
+      env.container.read(timerProvider.notifier).start();
+      await _flushAsync();
+
+      final startedBreak = env.container.read(timerProvider);
+      expect(startedBreak.mode, TimerMode.shortBreak);
+      expect(startedBreak.running, isTrue);
+      expect(startedBreak.remainingSeconds, const Settings().shortBreakLength * 60);
+      expect(env.container.read(tasksProvider).hasActiveInterval, isFalse);
+      expect(sounds.chimeCount, 0);
+    });
+
+    test('already-paused 00:00 timer remains paused through recovery and Play transitions normally', () async {
+      final pausedZeroBreak = PersistedAppState(
+        revision: 6,
+        checkpointMs: null,
+        tasks: [_task(id: 't1', focusedMs: 60000)],
+        activeInterval: null,
+        timer: const PersistedTimerRecord(
+          mode: TimerMode.shortBreak,
+          isRunning: false,
+          cycleCount: 1,
+          remainingSeconds: 0,
+        ),
+      );
+
+      final env = await _createEnv(
+        initialBackendData: {
+          PersistedAppState.storageKey: jsonEncode(pausedZeroBreak.toJson()),
+        },
+      );
+      final timer = env.container.read(timerProvider);
+      await env.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(
+        env.coordinator.recoveryResolution?.outcome,
+        RecoveryOutcome.cleanPaused,
+      );
+      expect(timer.running, isFalse);
+      expect(timer.mode, TimerMode.shortBreak);
+      expect(timer.remainingSeconds, 0);
+      expect(timer.cycleCount, 1);
+      expect(env.backend.writesTo(PersistedAppState.storageKey), 0);
+
+      // Explicit Play transitions Break -> Pomodoro and increments cycleCount once.
+      env.container.read(timerProvider.notifier).start();
+      await _flushAsync();
+
+      final next = env.container.read(timerProvider);
+      expect(next.mode, TimerMode.pomodoro);
+      expect(next.running, isFalse);
+      expect(next.remainingSeconds, const Settings().pomodoroLength * 60);
+      expect(next.cycleCount, 2);
+      expect(env.container.read(tasksProvider).tasks.single.focusedMs, 60000);
+    });
+
+    test('positive sub-second remainder ceils to 1 second while exact zero stays 0', () async {
+      final startMs = DateTime.utc(2026, 1, 1, 12, 0, 0).millisecondsSinceEpoch;
+      final endMs = startMs + 60000;
+
+      final subSecond = PersistedAppState(
+        revision: 1,
+        checkpointMs: endMs - 400, // 400ms remaining
+        tasks: [_task(id: 't1', focusedMs: 0, targetMinutes: 25)],
+        activeInterval: ActiveIntervalRecord(taskId: 't1', anchorMs: startMs),
+        timer: PersistedTimerRecord(
+          mode: TimerMode.pomodoro,
+          isRunning: true,
+          cycleCount: 0,
+          remainingSeconds: 1,
+          sessionStartMs: startMs,
+          sessionEndMs: endMs,
+        ),
+      );
+
+      final envSub = await _createEnv(
+        initialBackendData: {
+          PersistedAppState.storageKey: jsonEncode(subSecond.toJson()),
+        },
+      );
+      final timerSub = envSub.container.read(timerProvider);
+      final tasksSub = envSub.container.read(tasksProvider);
+      await envSub.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(timerSub.running, isFalse);
+      expect(timerSub.remainingSeconds, 1);
+      expect(tasksSub.tasks.single.focusedMs, 59600);
+
+      final exactZero = subSecond.copyWith(checkpointMs: () => endMs);
+      final envZero = await _createEnv(
+        initialBackendData: {
+          PersistedAppState.storageKey: jsonEncode(exactZero.toJson()),
+        },
+      );
+      final timerZero = envZero.container.read(timerProvider);
+      final tasksZero = envZero.container.read(tasksProvider);
+      await envZero.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(timerZero.running, isFalse);
+      expect(timerZero.remainingSeconds, 0);
+      expect(tasksZero.tasks.single.focusedMs, 60000);
+    });
+
+    test('timer and task recovery always share one cutoff and never exceed sessionEndMs or checkpointMs', () async {
+      final startMs = DateTime.utc(2026, 1, 1, 12, 0, 0).millisecondsSinceEpoch;
+      final endMs = startMs + 10 * 60000;
+
+      // Case 1: checkpointMs earlier than sessionEndMs -> cutoff = checkpointMs
+      final midCheckpointMs = startMs + 3 * 60000 + 500;
+      final midRunning = PersistedAppState(
+        revision: 1,
+        checkpointMs: midCheckpointMs,
+        tasks: [_task(id: 't1', focusedMs: 0, targetMinutes: 25)],
+        activeInterval: ActiveIntervalRecord(taskId: 't1', anchorMs: startMs),
+        timer: PersistedTimerRecord(
+          mode: TimerMode.pomodoro,
+          isRunning: true,
+          cycleCount: 0,
+          remainingSeconds: 10 * 60,
+          sessionStartMs: startMs,
+          sessionEndMs: endMs,
+        ),
+      );
+      final envMid = await _createEnv(
+        initialBackendData: {
+          PersistedAppState.storageKey: jsonEncode(midRunning.toJson()),
+        },
+      );
+      final midTimer = envMid.container.read(timerProvider);
+      final midTasks = envMid.container.read(tasksProvider);
+      await envMid.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(envMid.coordinator.recoveryResolution?.effectiveCutoffMs, midCheckpointMs);
+      expect(
+        midTimer.remainingSeconds,
+        AppStateRecoveryResolver.remainingSecondsFromMs(endMs - midCheckpointMs),
+      );
+      expect(midTasks.tasks.single.focusedMs, midCheckpointMs - startMs);
+
+      // Case 2: checkpointMs later than sessionEndMs -> cutoff clamped to sessionEndMs
+      final lateRunning = midRunning.copyWith(checkpointMs: () => endMs + 5 * 60000);
+      final envLate = await _createEnv(
+        initialBackendData: {
+          PersistedAppState.storageKey: jsonEncode(lateRunning.toJson()),
+        },
+      );
+      final lateTimer = envLate.container.read(timerProvider);
+      final lateTasks = envLate.container.read(tasksProvider);
+      await envLate.coordinator.hydrate(settings: const Settings());
+      await _flushAsync();
+
+      expect(envLate.coordinator.recoveryResolution?.effectiveCutoffMs, endMs);
+      expect(lateTimer.remainingSeconds, 0);
+      expect(lateTasks.tasks.single.focusedMs, endMs - startMs);
     });
   });
 }

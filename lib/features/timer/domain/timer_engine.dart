@@ -68,7 +68,11 @@ class TimerEngine {
   void start() {
     if (_disposed) return;
     final state = _getTimerState();
-    if (state.running || state.remainingSeconds <= 0) return;
+    if (state.running) return;
+    if (state.remainingSeconds <= 0) {
+      skip();
+      return;
+    }
 
     final nowMs = _clock.nowMs();
     final endMs = nowMs + state.remainingSeconds * 1000;

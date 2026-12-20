@@ -328,4 +328,155 @@ void main() {
     expect(state.mode, TimerMode.shortBreak);
     expect(state.cycleCount, 0);
   });
+
+  group('start() at 00:00 delegates to skip()', () {
+    test('paused Pomodoro at 00:00 transitions to short break silently without running at zero', () {
+      final observedStates = <TimerState>[];
+      final trackingEngine = TimerEngine(
+        clock: clock,
+        getTimerState: () => state,
+        setTimerState: (next) {
+          state = next;
+          observedStates.add(next);
+        },
+        getSettings: () => settings,
+        onSessionComplete: completedSessions.add,
+        onPomodoroTick: (rem, cycle) => pomodoroTicks.add((rem, cycle)),
+        onPlayCompletionSound: () => soundCount++,
+        onScheduleChanged: (endMs, mode) => schedules.add((endMs, mode)),
+        timerFactory: (_, cb) {
+          final t = FakeTimer(cb);
+          createdTimers.add(t);
+          return t;
+        },
+        autoStartScheduler: queuedAutoStarts.add,
+      );
+      addTearDown(trackingEngine.dispose);
+
+      state = const TimerState(
+        mode: TimerMode.pomodoro,
+        remainingSeconds: 0,
+        running: false,
+        cycleCount: 1,
+      );
+
+      trackingEngine.start();
+
+      expect(
+        observedStates.any((s) => s.running && s.remainingSeconds == 0),
+        isFalse,
+      );
+      expect(state.mode, TimerMode.shortBreak);
+      expect(state.remainingSeconds, settings.shortBreakLength * 60);
+      expect(state.running, isFalse);
+      expect(state.cycleCount, 1);
+      expect(soundCount, 0);
+      expect(completedSessions, hasLength(1));
+      expect(schedules.last, (null, TimerMode.pomodoro));
+      expect(queuedAutoStarts, isEmpty);
+      expect(createdTimers, isEmpty);
+    });
+
+    test('paused 4th Pomodoro at 00:00 transitions to long break without incrementing cycleCount', () {
+      state = const TimerState(
+        mode: TimerMode.pomodoro,
+        remainingSeconds: 0,
+        running: false,
+        cycleCount: 3,
+      );
+
+      engine.start();
+
+      expect(state.mode, TimerMode.longBreak);
+      expect(state.remainingSeconds, settings.longBreakLength * 60);
+      expect(state.running, isFalse);
+      expect(state.cycleCount, 3);
+      expect(soundCount, 0);
+    });
+
+    test('paused break at 00:00 transitions to Pomodoro and increments cycleCount exactly once', () {
+      state = const TimerState(
+        mode: TimerMode.shortBreak,
+        remainingSeconds: 0,
+        running: false,
+        cycleCount: 2,
+      );
+
+      engine.start();
+
+      expect(state.mode, TimerMode.pomodoro);
+      expect(state.remainingSeconds, settings.pomodoroLength * 60);
+      expect(state.running, isFalse);
+      expect(state.cycleCount, 3);
+      expect(soundCount, 0);
+      expect(completedSessions, hasLength(1));
+    });
+
+    test('honors autoStartBreak and autoStartPomodoro on the transitioned non-zero session', () {
+      settings = settings.copyWith(
+        autoStartBreak: true,
+        autoStartPomodoro: true,
+      );
+
+      // Paused Pomodoro at 00:00 -> Short Break -> queued auto-start runs Short Break.
+      state = const TimerState(
+        mode: TimerMode.pomodoro,
+        remainingSeconds: 0,
+        running: false,
+        cycleCount: 0,
+      );
+      engine.start();
+
+      expect(state.mode, TimerMode.shortBreak);
+      expect(state.remainingSeconds, settings.shortBreakLength * 60);
+      expect(state.running, isFalse);
+      expect(queuedAutoStarts, hasLength(1));
+
+      queuedAutoStarts.removeLast()();
+      expect(state.running, isTrue);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(state.endTimestampMs, clock.nowMs() + settings.shortBreakLength * 60000);
+      expect(soundCount, 0);
+
+      // Paused Short Break at 00:00 -> Pomodoro (cycleCount 1) -> queued auto-start runs Pomodoro.
+      state = const TimerState(
+        mode: TimerMode.shortBreak,
+        remainingSeconds: 0,
+        running: false,
+        cycleCount: 0,
+      );
+      engine.start();
+
+      expect(state.mode, TimerMode.pomodoro);
+      expect(state.remainingSeconds, settings.pomodoroLength * 60);
+      expect(state.cycleCount, 1);
+      expect(state.running, isFalse);
+      expect(queuedAutoStarts, hasLength(1));
+
+      queuedAutoStarts.removeLast()();
+      expect(state.running, isTrue);
+      expect(state.mode, TimerMode.pomodoro);
+      expect(state.endTimestampMs, clock.nowMs() + settings.pomodoroLength * 60000);
+      expect(soundCount, 0);
+    });
+
+    test('already-running session at zero remains a no-op on start()', () {
+      state = TimerState(
+        mode: TimerMode.pomodoro,
+        remainingSeconds: 0,
+        running: true,
+        cycleCount: 0,
+        startTimestampMs: clock.nowMs() - 1500000,
+        endTimestampMs: clock.nowMs(),
+      );
+
+      engine.start();
+
+      expect(state.mode, TimerMode.pomodoro);
+      expect(state.running, isTrue);
+      expect(state.remainingSeconds, 0);
+      expect(completedSessions, isEmpty);
+      expect(soundCount, 0);
+    });
+  });
 }
