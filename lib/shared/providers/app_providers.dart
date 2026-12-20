@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -70,6 +71,16 @@ final appStateCoordinatorProvider = Provider<AppStateCoordinator>((ref) {
   return AppStateCoordinator(
     store: ref.watch(appStateStoreProvider),
     legacyBackend: ref.watch(keyValueStorageBackendProvider),
+    onPersistError: (error, stackTrace) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stackTrace,
+          library: 'tawt/persistence',
+          context: ErrorDescription('while persisting PersistedAppState'),
+        ),
+      );
+    },
   );
 });
 

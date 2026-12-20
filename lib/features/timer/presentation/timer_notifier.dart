@@ -64,8 +64,49 @@ class TimerNotifier extends Notifier<TimerState> {
       }
     });
 
-    ref.onDispose(_engine.dispose);
+    final coordinator = ref.read(appStateCoordinatorProvider);
+    coordinator.addStateListener(_onAggregateSynced);
+    ref.onDispose(() {
+      coordinator.removeStateListener(_onAggregateSynced);
+      _engine.dispose();
+    });
     return AppStateCoordinator.timerStateFromRecord(recovery.state.timer);
+  }
+
+  void _onAggregateSynced(
+    PersistedAppState authoritative, {
+    required bool isRollback,
+  }) {
+    if (!ref.mounted) return;
+    final nextTimer = AppStateCoordinator.timerStateFromRecord(
+      authoritative.timer,
+    );
+    final prev = state;
+    final structuralChanged = prev.mode != nextTimer.mode ||
+        prev.running != nextTimer.running ||
+        prev.cycleCount != nextTimer.cycleCount ||
+        prev.startTimestampMs != nextTimer.startTimestampMs ||
+        prev.endTimestampMs != nextTimer.endTimestampMs;
+
+    if (!structuralChanged && nextTimer.running && prev.running) {
+      // Preserve live countdown ticks on async checkpoint confirmation or an
+      // unrelated task-only rollback.
+      return;
+    }
+
+    state = nextTimer;
+
+    if (isRollback && prev.running != nextTimer.running) {
+      final notifications = ref.read(notificationServiceProvider);
+      if (!nextTimer.running) {
+        notifications.cancelScheduled();
+      } else if (nextTimer.endTimestampMs != null) {
+        notifications.scheduleSessionEnd(
+          endTimestampMs: nextTimer.endTimestampMs!,
+          completedMode: nextTimer.mode,
+        );
+      }
+    }
   }
 
   void start() {

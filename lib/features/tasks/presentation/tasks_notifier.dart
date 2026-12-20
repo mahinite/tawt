@@ -123,11 +123,32 @@ class TasksNotifier extends Notifier<TasksState> {
 
     ref.listen<Settings>(settingsProvider, _onSettingsChanged);
 
+    final coordinator = ref.read(appStateCoordinatorProvider);
+    coordinator.addStateListener(_onAggregateSynced);
+    ref.onDispose(() => coordinator.removeStateListener(_onAggregateSynced));
+
     return TasksState(
       tasks: recovery.state.tasks,
       activeIntervalTaskId: recovery.state.activeInterval?.taskId,
       activeIntervalStartMs: recovery.state.activeInterval?.anchorMs,
     );
+  }
+
+  void _onAggregateSynced(
+    PersistedAppState authoritative, {
+    required bool isRollback,
+  }) {
+    if (!ref.mounted) return;
+    state = state.copyWith(
+      tasks: authoritative.tasks,
+      activeIntervalTaskId: () => authoritative.activeInterval?.taskId,
+      activeIntervalStartMs: () => authoritative.activeInterval?.anchorMs,
+    );
+
+    if (_lastDeletedTask != null &&
+        authoritative.tasks.any((t) => t.id == _lastDeletedTask!.task.id)) {
+      _lastDeletedTask = null;
+    }
   }
 
   void setDraftTitle(String title) {

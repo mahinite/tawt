@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -48,6 +49,7 @@ class _TestBackend implements KeyValueStorageBackend {
   final List<String> readKeys = <String>[];
 
   bool returnFalseOnWrite = false;
+  int failNextWrites = 0;
   Object? throwOnWrite;
   Completer<void>? writeGate;
   void Function(String key, String value)? onWriteAttempt;
@@ -67,6 +69,10 @@ class _TestBackend implements KeyValueStorageBackend {
     if (writeGate != null) {
       await writeGate!.future;
     }
+    if (failNextWrites > 0) {
+      failNextWrites--;
+      return false;
+    }
     if (throwOnWrite != null) {
       throw throwOnWrite!;
     }
@@ -75,6 +81,34 @@ class _TestBackend implements KeyValueStorageBackend {
     }
     data[key] = value;
     return true;
+  }
+}
+
+class _RecordingNotificationService implements NotificationService {
+  int scheduleCount = 0;
+  int cancelCount = 0;
+  int? lastScheduledEndMs;
+  TimerMode? lastScheduledMode;
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<void> requestPermissionsIfNeeded() async {}
+
+  @override
+  Future<void> scheduleSessionEnd({
+    required int endTimestampMs,
+    required TimerMode completedMode,
+  }) async {
+    scheduleCount++;
+    lastScheduledEndMs = endTimestampMs;
+    lastScheduledMode = completedMode;
+  }
+
+  @override
+  Future<void> cancelScheduled() async {
+    cancelCount++;
   }
 }
 
@@ -123,6 +157,8 @@ Future<
   Map<String, Object> initialPrefs = const {},
   DateTime? initialTime,
   _TestBackend? backendOverride,
+  NotificationService? notificationServiceOverride,
+  AppStatePersistErrorCallback? onPersistError,
 }) async {
   SharedPreferences.setMockInitialValues(initialPrefs);
   final prefs = await SharedPreferences.getInstance();
@@ -132,6 +168,7 @@ Future<
   final coordinator = AppStateCoordinator(
     store: store,
     legacyBackend: backend,
+    onPersistError: onPersistError,
   );
 
   final container = ProviderContainer(
@@ -141,8 +178,9 @@ Future<
       keyValueStorageBackendProvider.overrideWithValue(backend),
       appStateStoreProvider.overrideWithValue(store),
       appStateCoordinatorProvider.overrideWithValue(coordinator),
-      notificationServiceProvider
-          .overrideWithValue(const NoopNotificationService()),
+      notificationServiceProvider.overrideWithValue(
+        notificationServiceOverride ?? const NoopNotificationService(),
+      ),
       soundServiceProvider.overrideWithValue(const NoopSoundService()),
     ],
   );
@@ -692,6 +730,304 @@ void main() {
       expect(persisted.activeInterval, isNull);
       expect(persisted.tasks.singleWhere((t) => t.id == id).focusedMs, 0);
       _expectNoLegacyWrites(env.backend);
+    });
+  });
+
+  group('Constructor wiring and failed-write rollback synchronization', () {
+    test('appStateCoordinatorProvider constructs cleanly and forwards write errors to FlutterError.reportError', () async {
+      final previousOnError = FlutterError.onError;
+      final reportedDetails = <FlutterErrorDetails>[];
+      FlutterError.onError = reportedDetails.add;
+      addTearDown(() => FlutterError.onError = previousOnError);
+
+      SharedPreferences.setMockInitialValues(const {});
+      final prefs = await SharedPreferences.getInstance();
+      final backend = _TestBackend();
+      final container = ProviderContainer(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          clockProvider.overrideWithValue(_FakeClock()),
+          keyValueStorageBackendProvider.overrideWithValue(backend),
+          notificationServiceProvider
+              .overrideWithValue(const NoopNotificationService()),
+          soundServiceProvider.overrideWithValue(const NoopSoundService()),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      // Default provider constructs AppStateCoordinator with explicit named
+      // parameters (store:, legacyBackend:, onPersistError:).
+      final coordinator = container.read(appStateCoordinatorProvider);
+      container.read(tasksProvider);
+      await coordinator.hydrate(settings: const Settings());
+
+      backend.returnFalseOnWrite = true;
+      container.read(tasksProvider.notifier).addTask(
+            title: 'Should fail',
+            targetMinutes: 25,
+          );
+      await _flushAsync();
+
+      expect(coordinator.writeFailureCount, 1);
+      expect(coordinator.lastWriteError, isNotNull);
+      expect(reportedDetails, hasLength(1));
+      expect(reportedDetails.single.library, 'tawt/persistence');
+      expect(container.read(tasksProvider).tasks, isEmpty);
+      expect(_readAggregate(backend), isNull);
+
+      // Also verify direct explicit construction with all named parameters.
+      Object? directError;
+      final directCoordinator = AppStateCoordinator(
+        store: SharedPrefsAppStateStore(backend),
+        legacyBackend: backend,
+        onPersistError: (error, _) {
+          directError = error;
+        },
+      );
+      directCoordinator.hydrateSync(settings: const Settings());
+      await expectLater(
+        directCoordinator.commitTasksOnly(
+          (current) => [...current.tasks, _task(id: 'direct-fail')],
+        ),
+        throwsStateError,
+      );
+      expect(directError, isNotNull);
+    });
+
+    test('failed task-only writes roll back add, edit, and delete and clear undo record', () async {
+      final reportedErrors = <Object>[];
+      final env = await _createEnv(
+        onPersistError: (error, _) => reportedErrors.add(error),
+      );
+      final tasks = env.container.read(tasksProvider.notifier);
+
+      tasks.addTask(title: 'Saved', targetMinutes: 25);
+      await _flushAsync();
+      final savedTask = env.container.read(tasksProvider).tasks.single;
+
+      // Failed add rolls back while preserving user draft fields.
+      tasks.setDraftTitle('Draft typing');
+      env.backend.returnFalseOnWrite = true;
+      tasks.addTask(title: 'Uncommitted', targetMinutes: 10);
+      await _flushAsync();
+
+      expect(env.container.read(tasksProvider).tasks, hasLength(1));
+      expect(env.container.read(tasksProvider).tasks.single.id, savedTask.id);
+      expect(reportedErrors, hasLength(1));
+
+      // Failed edit rolls back title and targetMinutes.
+      tasks.editTask(savedTask.id, 'Edited title', 45);
+      await _flushAsync();
+
+      expect(env.container.read(tasksProvider).tasks.single.title, 'Saved');
+      expect(env.container.read(tasksProvider).tasks.single.targetMinutes, 25);
+      expect(reportedErrors, hasLength(2));
+
+      // Failed delete restores task and clears _lastDeletedTask so Undo cannot duplicate it.
+      tasks.deleteTask(savedTask.id);
+      final undoRev = tasks.undoRevision;
+      await _flushAsync();
+
+      expect(env.container.read(tasksProvider).tasks, hasLength(1));
+      expect(env.container.read(tasksProvider).tasks.single.id, savedTask.id);
+      expect(tasks.hasUndoRecord, isFalse);
+      expect(reportedErrors, hasLength(3));
+
+      // Calling Undo with the stale revision is now a safe no-op.
+      env.backend.returnFalseOnWrite = false;
+      tasks.undoDeletion(undoRev);
+      await _flushAsync();
+      expect(env.container.read(tasksProvider).tasks, hasLength(1));
+      expect(_readAggregate(env.backend)?.tasks, hasLength(1));
+      _expectNoLegacyWrites(env.backend);
+    });
+
+    test('failed timer boundary writes roll back timer state, active interval, checkpointMs, and notifications', () async {
+      final notifications = _RecordingNotificationService();
+      final env = await _createEnv(
+        notificationServiceOverride: notifications,
+      );
+      final tasks = env.container.read(tasksProvider.notifier);
+      final timer = env.container.read(timerProvider.notifier);
+
+      tasks.addTask(title: 'Focus', targetMinutes: 25);
+      final taskId = env.container.read(tasksProvider).activeTask!.id;
+      await _flushAsync();
+
+      // Failed start() rolls back running state, clears activeInterval, cancels notification.
+      final cancelBeforeStartFail = notifications.cancelCount;
+      env.backend.returnFalseOnWrite = true;
+      timer.start();
+      await _flushAsync();
+
+      expect(env.container.read(timerProvider).running, isFalse);
+      expect(env.container.read(tasksProvider).hasActiveInterval, isFalse);
+      expect(env.coordinator.lastCheckpointMs, isNull);
+      expect(notifications.cancelCount, greaterThan(cancelBeforeStartFail));
+      expect(_readAggregate(env.backend)?.timer.isRunning, isFalse);
+
+      // Successful start() establishes committed running state.
+      env.backend.returnFalseOnWrite = false;
+      timer.start();
+      final startMs = env.clock.nowMs();
+      await _flushAsync();
+      final expectedEndMs = env.container.read(timerProvider).endTimestampMs;
+
+      expect(env.container.read(timerProvider).running, isTrue);
+      expect(env.container.read(tasksProvider).activeIntervalTaskId, taskId);
+      expect(env.coordinator.lastCheckpointMs, startMs);
+
+      // Failed pause() rolls back to running state, restores activeInterval and checkpointMs,
+      // and reschedules session-end notification.
+      final scheduleBeforePauseFail = notifications.scheduleCount;
+      env.clock.advance(const Duration(seconds: 10));
+      env.backend.returnFalseOnWrite = true;
+      timer.pause();
+      await _flushAsync();
+
+      expect(env.container.read(timerProvider).running, isTrue);
+      expect(env.container.read(timerProvider).endTimestampMs, expectedEndMs);
+      expect(env.container.read(tasksProvider).activeIntervalTaskId, taskId);
+      expect(env.container.read(tasksProvider).activeIntervalStartMs, startMs);
+      expect(env.coordinator.lastCheckpointMs, startMs);
+      expect(notifications.scheduleCount, scheduleBeforePauseFail + 1);
+      expect(notifications.lastScheduledEndMs, expectedEndMs);
+      expect(notifications.lastScheduledMode, TimerMode.pomodoro);
+      expect(_readAggregate(env.backend)?.timer.isRunning, isTrue);
+
+      // Failed resetCycleCount() while running keeps cycleCount and activeInterval.
+      env.backend.returnFalseOnWrite = false;
+      timer.pause();
+      await _flushAsync();
+      timer.skip();
+      timer.skip();
+      timer.start();
+      await _flushAsync();
+      expect(env.container.read(timerProvider).cycleCount, 1);
+      expect(env.container.read(timerProvider).running, isTrue);
+
+      env.backend.returnFalseOnWrite = true;
+      timer.resetCycleCount();
+      await _flushAsync();
+      expect(env.container.read(timerProvider).cycleCount, 1);
+      expect(env.container.read(timerProvider).running, isTrue);
+      expect(env.container.read(tasksProvider).activeIntervalTaskId, taskId);
+      expect(_readAggregate(env.backend)?.timer.cycleCount, 1);
+      _expectNoLegacyWrites(env.backend);
+    });
+
+    test('failed write followed by successful newer operation settles on newer committed aggregate', () async {
+      final env = await _createEnv();
+      final tasks = env.container.read(tasksProvider.notifier);
+
+      tasks.addTask(title: 'First', targetMinutes: 25);
+      await _flushAsync();
+
+      env.backend.returnFalseOnWrite = true;
+      tasks.addTask(title: 'Failed second', targetMinutes: 15);
+      await _flushAsync();
+      expect(env.container.read(tasksProvider).tasks.map((t) => t.title), [
+        'First',
+      ]);
+
+      env.backend.returnFalseOnWrite = false;
+      tasks.addTask(title: 'Committed third', targetMinutes: 20);
+      await _flushAsync();
+
+      final notifierTitles =
+          env.container.read(tasksProvider).tasks.map((t) => t.title).toList();
+      final diskTitles =
+          _readAggregate(env.backend)!.tasks.map((t) => t.title).toList();
+      expect(notifierTitles, ['First', 'Committed third']);
+      expect(diskTitles, ['First', 'Committed third']);
+      expect(env.coordinator.writeFailureCount, 1);
+    });
+
+    test('stale failed concurrent write does not roll back newer queued successful write', () async {
+      final env = await _createEnv();
+      final tasks = env.container.read(tasksProvider.notifier);
+      final timer = env.container.read(timerProvider.notifier);
+
+      tasks.addTask(title: 'Initial', targetMinutes: 25);
+      await _flushAsync();
+      final initialId = env.container.read(tasksProvider).tasks.single.id;
+
+      timer.start();
+      await _flushAsync();
+      final startMs = env.clock.nowMs();
+
+      // Gate writes and make only the first queued write fail.
+      final gate = Completer<void>();
+      env.backend.writeGate = gate;
+      env.backend.failNextWrites = 1;
+
+      // Op 1: boundary checkpoint (advances checkpointMs +30s) -> fails.
+      env.clock.advance(const Duration(seconds: 30));
+      tasks.checkpointIfDue(
+        maxEndMs: env.container.read(timerProvider).endTimestampMs,
+      );
+      // Op 2: concurrent task edit queued behind Op 1 -> succeeds.
+      tasks.editTask(initialId, 'Initial edited', 30);
+
+      await _flushAsync();
+      env.backend.writeGate = null;
+      gate.complete();
+      await _flushAsync();
+
+      final persisted = _readAggregate(env.backend)!;
+      final notifierTasks = env.container.read(tasksProvider);
+      expect(env.coordinator.writeFailureCount, 1);
+      expect(persisted.tasks.single.title, 'Initial edited');
+      expect(persisted.tasks.single.targetMinutes, 30);
+      expect(persisted.tasks.single.focusedMs, 0);
+      expect(persisted.timer.isRunning, isTrue);
+      expect(persisted.checkpointMs, startMs);
+
+      expect(notifierTasks.tasks.single.title, 'Initial edited');
+      expect(notifierTasks.tasks.single.targetMinutes, 30);
+      expect(notifierTasks.tasks.single.focusedMs, 0);
+      expect(notifierTasks.activeIntervalStartMs, startMs);
+      expect(env.container.read(timerProvider).running, isTrue);
+      expect(env.coordinator.lastCheckpointMs, startMs);
+      _expectNoLegacyWrites(env.backend);
+    });
+
+    test('successful persistence keeps draftTitle and live running remainingSeconds intact', () async {
+      final env = await _createEnv();
+      final tasks = env.container.read(tasksProvider.notifier);
+      final timer = env.container.read(timerProvider.notifier);
+
+      tasks.addTask(title: 'Focus', targetMinutes: 25);
+      await _flushAsync();
+
+      timer.start();
+      await _flushAsync();
+
+      // Simulate in-memory draft input and a ticked countdown value before the
+      // async checkpoint write settles.
+      tasks.setDraftTitle('Next idea');
+      final gate = Completer<void>();
+      env.backend.writeGate = gate;
+
+      env.clock.advance(const Duration(seconds: 30));
+      tasks.checkpointIfDue(
+        maxEndMs: env.container.read(timerProvider).endTimestampMs,
+      );
+      final remainingBeforeCommit =
+          env.container.read(timerProvider).remainingSeconds;
+
+      await _flushAsync();
+      env.backend.writeGate = null;
+      gate.complete();
+      await _flushAsync();
+
+      expect(env.container.read(tasksProvider).draftTitle, 'Next idea');
+      expect(env.container.read(tasksProvider).tasks.single.focusedMs, 30000);
+      expect(
+        env.container.read(timerProvider).remainingSeconds,
+        remainingBeforeCommit,
+      );
+      expect(_readAggregate(env.backend)?.tasks.single.focusedMs, 30000);
     });
   });
 }

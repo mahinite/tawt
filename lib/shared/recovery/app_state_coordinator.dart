@@ -14,6 +14,13 @@ typedef AppStatePersistErrorCallback = void Function(
   StackTrace stackTrace,
 );
 
+/// Callback invoked when the coordinator confirms or rolls back the
+/// authoritative aggregate for subscribed notifiers.
+typedef AppStateSyncListener = void Function(
+  PersistedAppState authoritativeState, {
+  required bool isRollback,
+});
+
 /// Single application-level coordinator mediating cold-start hydration/recovery
 /// and all aggregate mutations against [AppStateStore].
 ///
@@ -31,14 +38,18 @@ typedef AppStatePersistErrorCallback = void Function(
 /// - Never writes to or falls back to legacy storage keys.
 class AppStateCoordinator {
   AppStateCoordinator({
-    required this._store,
-    required this._legacyBackend,
+    required AppStateStore store,
+    required KeyValueStorageBackend legacyBackend,
     this.onPersistError,
-  });
+    // ignore: prefer_initializing_formals
+  })  : _store = store,
+        // ignore: prefer_initializing_formals
+        _legacyBackend = legacyBackend;
 
   final AppStateStore _store;
   final KeyValueStorageBackend _legacyBackend;
   final AppStatePersistErrorCallback? onPersistError;
+  final List<AppStateSyncListener> _stateListeners = <AppStateSyncListener>[];
 
   bool _hydrated = false;
   AppStateRecoveryResolution? _recoveryResolution;
@@ -50,6 +61,8 @@ class AppStateCoordinator {
   Object? _hydrationError;
   Object? _lastWriteError;
   int _writeFailureCount = 0;
+  int _nextOperationSeq = 0;
+  int _lastCommittedSeq = 0;
 
   bool get isHydrated => _hydrated;
 
@@ -78,6 +91,19 @@ class AppStateCoordinator {
   /// idempotent.
   void noteScheduledCheckpointMs(int? checkpointMs) {
     _lastCheckpointMs = checkpointMs;
+  }
+
+  /// Registers a notifier listener to receive committed or rolled-back
+  /// authoritative aggregate states.
+  void addStateListener(AppStateSyncListener listener) {
+    if (!_stateListeners.contains(listener)) {
+      _stateListeners.add(listener);
+    }
+  }
+
+  /// Unregisters a previously added [AppStateSyncListener].
+  void removeStateListener(AppStateSyncListener listener) {
+    _stateListeners.remove(listener);
   }
 
   /// Resolves cold-start hydration synchronously for Riverpod `Notifier.build`
@@ -237,6 +263,7 @@ class AppStateCoordinator {
   Future<PersistedAppState> _executeUpdate(
     PersistedAppState? Function(PersistedAppState current) transform,
   ) async {
+    final opSeq = ++_nextOperationSeq;
     try {
       bool didSkip = false;
       final persisted = await _store.update(
@@ -256,6 +283,10 @@ class AppStateCoordinator {
         fallbackIfUnavailable: _fallbackForUpdate,
       );
 
+      if (opSeq >= _lastCommittedSeq) {
+        _lastCommittedSeq = opSeq;
+      }
+
       if (didSkip) {
         if (_initialEmptyState == null || persisted.revision > 0) {
           _lastCommittedState = persisted;
@@ -264,10 +295,39 @@ class AppStateCoordinator {
         _initialEmptyState = null;
         _lastCommittedState = persisted;
       }
+
+      // Publish only when no newer operation has already been enqueued so a
+      // settling older write never reverts a newer in-flight/committed update.
+      if (opSeq == _nextOperationSeq) {
+        _lastCheckpointMs = persisted.checkpointMs;
+        _notifyStateListeners(persisted, isRollback: false);
+      }
       return persisted;
     } catch (error, stackTrace) {
       _recordWriteFailure(error, stackTrace);
+
+      // Stale failed operations must never roll back a newer successful or
+      // still-pending queued operation.
+      if (opSeq > _lastCommittedSeq && opSeq == _nextOperationSeq) {
+        final rollbackState = _lastCommittedState ??
+            _initialEmptyState ??
+            _recoveryResolution?.state;
+        if (rollbackState != null) {
+          _lastCheckpointMs = rollbackState.checkpointMs;
+          _notifyStateListeners(rollbackState, isRollback: true);
+        }
+      }
       rethrow;
+    }
+  }
+
+  void _notifyStateListeners(
+    PersistedAppState state, {
+    required bool isRollback,
+  }) {
+    final listeners = List<AppStateSyncListener>.of(_stateListeners);
+    for (final listener in listeners) {
+      listener(state, isRollback: isRollback);
     }
   }
 
