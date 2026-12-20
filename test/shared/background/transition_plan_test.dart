@@ -408,6 +408,40 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('rejects expired running sessions when firstEndMs <= createdAtMs', () {
+      const settings = Settings();
+      final running = _runningState(startMs: 1000, durationSeconds: 60);
+      const firstEndMs = 1000 + 60 * 1000;
+
+      // firstEndMs == createdAtMs
+      expect(
+        () => TransitionPlanGenerator.generate(
+          runningState: running,
+          settings: settings,
+          autoStartNextSession: false,
+          planId: 'expired-equal',
+          planGeneration: 1,
+          createdAtMs: firstEndMs,
+          sourceAggregateRevision: 0,
+        ),
+        throwsArgumentError,
+      );
+
+      // firstEndMs < createdAtMs
+      expect(
+        () => TransitionPlanGenerator.generate(
+          runningState: running,
+          settings: settings,
+          autoStartNextSession: true,
+          planId: 'expired-past',
+          planGeneration: 1,
+          createdAtMs: firstEndMs + 1,
+          sourceAggregateRevision: 0,
+        ),
+        throwsArgumentError,
+      );
+    });
   });
 
   group('TransitionPlan serialization, validation, and immutability', () {
@@ -604,6 +638,31 @@ void main() {
           reason: 'Expected tryFromJson to reject: ${entry.key}',
         );
       }
+    });
+
+    test('rejects multi-segment plan with autoStartDisabled stopReason', () {
+      final validTwoSegmentPlan = buildValidTwoSegmentPlan();
+      expect(TransitionPlan.validate(validTwoSegmentPlan), isNull);
+
+      final invalidPlan = TransitionPlan(
+        schemaVersion: validTwoSegmentPlan.schemaVersion,
+        planId: validTwoSegmentPlan.planId,
+        planGeneration: validTwoSegmentPlan.planGeneration,
+        createdAtMs: validTwoSegmentPlan.createdAtMs,
+        sourceAggregateRevision: validTwoSegmentPlan.sourceAggregateRevision,
+        soundEnabled: validTwoSegmentPlan.soundEnabled,
+        segments: validTwoSegmentPlan.segments,
+        terminalState: TerminalPausedState(
+          mode: validTwoSegmentPlan.terminalState.mode,
+          cycleCount: validTwoSegmentPlan.terminalState.cycleCount,
+          remainingSeconds: validTwoSegmentPlan.terminalState.remainingSeconds,
+          stopReason: TransitionPlanStopReason.autoStartDisabled,
+        ),
+      );
+
+      expect(invalidPlan.segments, hasLength(2));
+      expect(TransitionPlan.validate(invalidPlan), isNotNull);
+      expect(TransitionPlan.tryFromJson(invalidPlan.toJson()), isNull);
     });
   });
 }

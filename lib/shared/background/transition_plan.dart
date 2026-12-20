@@ -347,6 +347,11 @@ final class TransitionPlan {
       return 'terminalState.remainingSeconds out of range: '
           '${terminal.remainingSeconds}';
     }
+    if (terminal.stopReason == TransitionPlanStopReason.autoStartDisabled &&
+        plan.segments.length != 1) {
+      return 'autoStartDisabled requires exactly 1 segment, '
+          'got ${plan.segments.length}';
+    }
 
     final last = plan.segments.last;
     final terminalTransitionError = _validateTransitionPair(

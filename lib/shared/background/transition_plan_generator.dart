@@ -80,6 +80,12 @@ abstract final class TransitionPlanGenerator {
         'createdAtMs must be non-negative',
       );
     }
+    if (firstEndMs <= createdAtMs) {
+      throw ArgumentError(
+        'Cannot generate a TransitionPlan for an expired running session: '
+        'endTimestampMs ($firstEndMs) must be > createdAtMs ($createdAtMs)',
+      );
+    }
     if (sourceAggregateRevision < 0) {
       throw ArgumentError.value(
         sourceAggregateRevision,
