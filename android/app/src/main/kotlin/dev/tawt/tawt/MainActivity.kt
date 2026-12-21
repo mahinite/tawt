@@ -6,12 +6,46 @@ import android.os.Bundle
 import android.view.View
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import dev.tawt.tawt.background.BackgroundEventsChannelHandler
+import dev.tawt.tawt.background.BackgroundExecutionCoordinator
+import dev.tawt.tawt.background.JournalConstants
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+  private var backgroundEventsChannel: MethodChannel? = null
+  private var backgroundEventsHandler: BackgroundEventsChannelHandler? = null
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     setupEdgeToEdge()
+  }
+
+  override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+    super.configureFlutterEngine(flutterEngine)
+    detachBackgroundEventsChannel()
+    val coordinator = BackgroundExecutionCoordinator.getInstance(applicationContext)
+    val handler = BackgroundEventsChannelHandler(coordinator)
+    val channel = MethodChannel(
+      flutterEngine.dartExecutor.binaryMessenger,
+      JournalConstants.CHANNEL_NAME,
+    )
+    channel.setMethodCallHandler(handler)
+    backgroundEventsChannel = channel
+    backgroundEventsHandler = handler
+  }
+
+  override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+    detachBackgroundEventsChannel()
+    super.cleanUpFlutterEngine(flutterEngine)
+  }
+
+  private fun detachBackgroundEventsChannel() {
+    backgroundEventsChannel?.setMethodCallHandler(null)
+    backgroundEventsChannel = null
+    backgroundEventsHandler?.dispose()
+    backgroundEventsHandler = null
   }
 
   private fun setupEdgeToEdge() {
