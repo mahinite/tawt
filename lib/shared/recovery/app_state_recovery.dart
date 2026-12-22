@@ -675,6 +675,27 @@ abstract final class AppStateRecoveryResolver {
     );
   }
 
+  /// Pure shared helper that applies elapsed focus time between
+  /// [activeInterval.anchorMs] and [cutoffMs] using [TaskTiming.applyTimestamps].
+  ///
+  /// Returns unchanged [tasks] when not in Pomodoro mode, when
+  /// [activeInterval] is `null`, or when `activeInterval.anchorMs >= cutoffMs`.
+  static ({List<Task> tasks, List<String> newlyExpiredTaskIds})
+      recoverTasksUpToCutoff({
+    required List<Task> tasks,
+    required ActiveIntervalRecord? activeInterval,
+    required TimerMode timerMode,
+    required Settings settings,
+    required int cutoffMs,
+  }) =>
+          _recoverTasksUpToCutoff(
+            tasks: tasks,
+            activeInterval: activeInterval,
+            timerMode: timerMode,
+            settings: settings,
+            cutoffMs: cutoffMs,
+          );
+
   static ({List<Task> tasks, List<String> newlyExpiredTaskIds})
       _recoverTasksUpToCutoff({
     required List<Task> tasks,
