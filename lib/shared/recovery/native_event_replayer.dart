@@ -110,6 +110,38 @@ final class NativeEventReplayResult {
 /// - Never reads live [Settings] to invent timer transitions or durations, and
 ///   never acknowledges or mutates native journal state.
 abstract final class NativeEventReplayer {
+  /// Returns `true` iff [event] carries a complete, Stage B–valid deterministic
+  /// identity (`planId`, `planGeneration`, `segmentId`, `segmentIndex`,
+  /// `expectedMode`, `expectedCycleCount`, `scheduledAtMs`).
+  ///
+  /// Note: `PersistedAppState` v3 intentionally does not store `planId` or
+  /// `finalSegmentIndex`, so Stage C enforces Stage B's structural bounds here
+  /// and relies on Stage B's `AcceptedPlanState` for `planId` and
+  /// `finalSegmentIndex` enforcement at append time.
+  static bool hasValidDeterministicIdentity(NativeEventRecord event) {
+    if (!event.type.isDeterministicPlanEvent) return false;
+    final planId = event.planId;
+    final planGeneration = event.planGeneration;
+    final segmentId = event.segmentId;
+    final segmentIndex = event.segmentIndex;
+    final expectedMode = event.expectedMode;
+    final expectedCycleCount = event.expectedCycleCount;
+    final scheduledAtMs = event.scheduledAtMs;
+
+    if (planId == null || !_isValidId(planId)) return false;
+    if (planGeneration == null || planGeneration < 0) return false;
+    if (segmentId == null || !_isValidId(segmentId)) return false;
+    if (segmentIndex == null ||
+        segmentIndex < 0 ||
+        segmentIndex > NativeJournalConstants.maxSegmentIndex) {
+      return false;
+    }
+    if (expectedMode == null) return false;
+    if (expectedCycleCount == null || expectedCycleCount < 0) return false;
+    if (scheduledAtMs == null || scheduledAtMs < 0) return false;
+    return true;
+  }
+
   /// Returns `true` iff [event] provably describes the exact single running
   /// segment (`segmentIndex == 0`) currently persisted in [state].
   ///
@@ -119,13 +151,17 @@ abstract final class NativeEventReplayer {
     PersistedAppState state,
     NativeEventRecord event,
   ) {
+    if (!hasValidDeterministicIdentity(event)) {
+      return false;
+    }
+
     final timer = state.timer;
     final startMs = timer.sessionStartMs;
     final endMs = timer.sessionEndMs;
-    final eventGen = event.planGeneration;
-    final eventMode = event.expectedMode;
-    final eventCycleCount = event.expectedCycleCount;
-    final scheduledAtMs = event.scheduledAtMs;
+    final eventGen = event.planGeneration!;
+    final eventMode = event.expectedMode!;
+    final eventCycleCount = event.expectedCycleCount!;
+    final scheduledAtMs = event.scheduledAtMs!;
 
     if (!timer.isRunning ||
         startMs == null ||
@@ -135,17 +171,12 @@ abstract final class NativeEventReplayer {
     }
 
     if (state.activePlanGeneration == PersistedAppState.noPlanGeneration ||
-        eventGen == null ||
         eventGen <= state.cancelledThroughPlanGeneration ||
         eventGen != state.activePlanGeneration) {
       return false;
     }
 
-    if (event.segmentIndex != 0 ||
-        eventMode == null ||
-        eventCycleCount == null ||
-        scheduledAtMs == null ||
-        scheduledAtMs < 0) {
+    if (event.segmentIndex != 0) {
       return false;
     }
 
@@ -383,14 +414,22 @@ abstract final class NativeEventReplayer {
 
       case NativeEventType.boundaryReached:
         if (!isExactActiveSegmentBoundary(working, event)) {
+          final isUnprovableTaskRecovery = needTask &&
+              !needTimer &&
+              !working.timer.isRunning &&
+              hasValidDeterministicIdentity(event) &&
+              event.segmentIndex == 0 &&
+              event.planGeneration == working.activePlanGeneration &&
+              event.planGeneration! > working.cancelledThroughPlanGeneration;
           return _EventStepResult(
             state: working,
             disposition: NativeEventDisposition.skippedUnmatchedOrStale,
             appliedTaskDomain: false,
             appliedTimerDomain: false,
             mutatedDomainOrGeneration: false,
-            reason:
-                'boundaryReached did not exactly match active segment 0',
+            reason: isUnprovableTaskRecovery
+                ? 'Timer already paused without persisted session timestamps or activeInterval; task cutoff cannot be proven conservatively'
+                : 'boundaryReached did not exactly match active segment 0',
           );
         }
 
@@ -411,7 +450,12 @@ abstract final class NativeEventReplayer {
             settings: settings,
             cutoffMs: cutoffMs,
           );
-          next = next.copyWith(tasks: taskRecovery.tasks);
+          next = next.copyWith(
+            tasks: taskRecovery.tasks,
+            // Clear activeInterval once flushed so a task-only recovery while
+            // timer watermark is already ahead cannot double-apply.
+            activeInterval: () => null,
+          );
           expired = taskRecovery.newlyExpiredTaskIds;
           appliedTask = true;
         }
@@ -441,7 +485,19 @@ abstract final class NativeEventReplayer {
         int? cutoffMs;
         var expired = const <String>[];
 
-        if (isExactActiveSegmentBoundary(next, event)) {
+        final validIdentity = hasValidDeterministicIdentity(event);
+        final matchedExactSegment0 =
+            validIdentity && isExactActiveSegmentBoundary(next, event);
+        final isUnprovableTaskRecovery = !matchedExactSegment0 &&
+            needTask &&
+            !needTimer &&
+            !next.timer.isRunning &&
+            validIdentity &&
+            event.segmentIndex == 0 &&
+            event.planGeneration == next.activePlanGeneration &&
+            event.planGeneration! > next.cancelledThroughPlanGeneration;
+
+        if (matchedExactSegment0) {
           final endMs = next.timer.sessionEndMs!;
           cutoffMs = endMs; // Proven == event.scheduledAtMs!
 
@@ -456,7 +512,10 @@ abstract final class NativeEventReplayer {
               settings: settings,
               cutoffMs: cutoffMs,
             );
-            next = next.copyWith(tasks: taskRecovery.tasks);
+            next = next.copyWith(
+              tasks: taskRecovery.tasks,
+              activeInterval: () => null,
+            );
             expired = taskRecovery.newlyExpiredTaskIds;
             appliedTask = true;
           }
@@ -476,11 +535,19 @@ abstract final class NativeEventReplayer {
           }
         }
 
+        // Only close the matching active generation when terminal identity is
+        // Stage B–valid and either the timer is already paused (e.g., segment 0
+        // boundary already processed) or this event matched active segment 0.
+        // Never allow an invalid or mismatched planExhausted to close a running
+        // segment 0 or jump a paused segment 0 to a later segment's mode/cycle.
         final eventGen = event.planGeneration;
-        if (eventGen != null &&
+        final canCloseGeneration = validIdentity &&
+            eventGen != null &&
             next.activePlanGeneration != PersistedAppState.noPlanGeneration &&
             eventGen == next.activePlanGeneration &&
-            eventGen > next.cancelledThroughPlanGeneration) {
+            eventGen > next.cancelledThroughPlanGeneration &&
+            (!next.timer.isRunning || matchedExactSegment0);
+        if (canCloseGeneration) {
           next = next.copyWith(
             activePlanGeneration: PersistedAppState.noPlanGeneration,
             cancelledThroughPlanGeneration: math.max(
@@ -504,9 +571,15 @@ abstract final class NativeEventReplayer {
           newlyExpiredTaskIds: expired,
           reason: mutated
               ? (closedGeneration && !appliedTask && !appliedTimer
-                  ? 'Closed matching activePlanGeneration without mutating paused or later-segment state'
+                  ? (isUnprovableTaskRecovery
+                      ? 'Closed matching activePlanGeneration; task cutoff could not be proven after timer pause'
+                      : 'Closed matching activePlanGeneration without mutating paused or later-segment state')
                   : null)
-              : 'planExhausted did not match an active plan generation',
+              : (!validIdentity
+                  ? 'planExhausted had invalid deterministic terminal segment identity'
+                  : (isUnprovableTaskRecovery
+                      ? 'Timer already paused without persisted session timestamps or activeInterval; task cutoff cannot be proven conservatively'
+                      : 'planExhausted did not match an active plan generation')),
         );
 
       case NativeEventType.interruptedByReboot:
@@ -583,6 +656,12 @@ abstract final class NativeEventReplayer {
           newlyExpiredTaskIds: expired,
         );
     }
+  }
+
+  static bool _isValidId(String value) {
+    return value.trim().isNotEmpty &&
+        value == value.trim() &&
+        value.length <= NativeJournalConstants.maxIdLength;
   }
 
   static PersistedAppState _pauseState(

@@ -934,4 +934,563 @@ void main() {
       );
     });
   });
+
+  group('Focused C2 correction: independent watermark recovery & planExhausted bounds', () {
+    test('timer watermark ahead of task watermark on running provable segment 0 flushes tasks once and clears activeInterval', () {
+      final base = _runningPomodoro(
+        sessionStartMs: 100000,
+        sessionEndMs: 1600000,
+        checkpointMs: 130000,
+        lastTaskEventSeq: 3,
+        lastTimerEventSeq: 5,
+        tasks: [_makeTask(id: 't1', focusedMs: 10000)],
+      );
+      final event = _deterministicEvent(
+        eventSeq: 5,
+        type: NativeEventType.boundaryReached,
+        planGeneration: 3,
+        segmentIndex: 0,
+        expectedMode: TimerMode.pomodoro,
+        expectedCycleCount: 1,
+        scheduledAtMs: 1600000,
+      );
+
+      final first = NativeEventReplayer.replayEvents(
+        baseState: base,
+        events: [event],
+        settings: manualSettings,
+      );
+
+      expect(first.changed, isTrue);
+      expect(first.didApplyStateEvent, isTrue);
+      expect(first.effectiveCutoffMs, 1600000);
+      expect(first.entries.single.disposition, NativeEventDisposition.applied);
+      expect(first.entries.single.appliedTaskDomain, isTrue);
+      expect(first.entries.single.appliedTimerDomain, isFalse);
+      // Task flushed from anchor 100000 to sessionEndMs 1600000 (+1500000ms).
+      expect(first.state.tasks.single.focusedMs, 1510000);
+      expect(first.state.activeInterval, isNull);
+      // Timer untouched because lastTimerEventSeq already covered event 5.
+      expect(first.state.timer, base.timer);
+      expect(first.state.lastTaskEventSeq, 5);
+      expect(first.state.lastTimerEventSeq, 5);
+      expect(first.ackableEventSeq, 5);
+      expect(PersistedAppState.validate(first.state), isNull);
+
+      final second = NativeEventReplayer.replayEvents(
+        baseState: first.state,
+        events: [event],
+        settings: manualSettings,
+      );
+      expect(second.changed, isFalse);
+      expect(second.didApplyStateEvent, isFalse);
+      expect(second.state, first.state);
+      expect(
+        second.entries.single.disposition,
+        NativeEventDisposition.skippedAlreadyApplied,
+      );
+      expect(second.entries.single.appliedTaskDomain, isFalse);
+      expect(second.entries.single.appliedTimerDomain, isFalse);
+    });
+
+    test('task watermark ahead of timer watermark pauses timer without double-counting tasks and is idempotent', () {
+      final base = _runningPomodoro(
+        sessionStartMs: 100000,
+        sessionEndMs: 1600000,
+        checkpointMs: 130000,
+        lastTaskEventSeq: 5,
+        lastTimerEventSeq: 3,
+        tasks: [_makeTask(id: 't1', focusedMs: 1510000)],
+      );
+      final event = _deterministicEvent(
+        eventSeq: 5,
+        type: NativeEventType.boundaryReached,
+        planGeneration: 3,
+        segmentIndex: 0,
+        expectedMode: TimerMode.pomodoro,
+        expectedCycleCount: 1,
+        scheduledAtMs: 1600000,
+      );
+
+      final first = NativeEventReplayer.replayEvents(
+        baseState: base,
+        events: [event],
+        settings: manualSettings,
+      );
+
+      expect(first.changed, isTrue);
+      expect(first.didApplyStateEvent, isTrue);
+      expect(first.effectiveCutoffMs, 1600000);
+      expect(first.entries.single.disposition, NativeEventDisposition.applied);
+      expect(first.entries.single.appliedTaskDomain, isFalse);
+      expect(first.entries.single.appliedTimerDomain, isTrue);
+      // Task focus time untouched (no double-counting).
+      expect(first.state.tasks.single.focusedMs, 1510000);
+      expect(first.state.activeInterval, isNull);
+      expect(first.state.checkpointMs, isNull);
+      expect(first.state.timer.isRunning, isFalse);
+      expect(first.state.timer.remainingSeconds, 0);
+      expect(first.state.timer.mode, TimerMode.pomodoro);
+      expect(first.state.timer.cycleCount, 1);
+      expect(first.state.lastTaskEventSeq, 5);
+      expect(first.state.lastTimerEventSeq, 5);
+      expect(first.ackableEventSeq, 5);
+      expect(PersistedAppState.validate(first.state), isNull);
+
+      final second = NativeEventReplayer.replayEvents(
+        baseState: first.state,
+        events: [event],
+        settings: manualSettings,
+      );
+      expect(second.changed, isFalse);
+      expect(second.didApplyStateEvent, isFalse);
+      expect(second.state, first.state);
+      expect(
+        second.entries.single.disposition,
+        NativeEventDisposition.skippedAlreadyApplied,
+      );
+      expect(second.entries.single.appliedTaskDomain, isFalse);
+      expect(second.entries.single.appliedTimerDomain, isFalse);
+    });
+
+    test('unprovable task cutoff after timer already paused fails conservatively without guessing focus time', () {
+      final paused = _pausedState(
+        mode: TimerMode.pomodoro,
+        cycleCount: 1,
+        remainingSeconds: 0,
+        activePlanGeneration: 3,
+        cancelledThroughPlanGeneration: 2,
+        lastTaskEventSeq: 3,
+        lastTimerEventSeq: 5,
+        tasks: [_makeTask(id: 't1', focusedMs: 40000)],
+      );
+
+      final boundary = _deterministicEvent(
+        eventSeq: 5,
+        type: NativeEventType.boundaryReached,
+        planGeneration: 3,
+        segmentIndex: 0,
+        expectedMode: TimerMode.pomodoro,
+        expectedCycleCount: 1,
+        scheduledAtMs: 1600000,
+      );
+      final boundaryResult = NativeEventReplayer.replayEvents(
+        baseState: paused,
+        events: [boundary],
+        settings: manualSettings,
+      );
+      expect(boundaryResult.didApplyStateEvent, isFalse);
+      expect(boundaryResult.effectiveCutoffMs, isNull);
+      expect(boundaryResult.state.tasks, paused.tasks);
+      expect(boundaryResult.state.timer, paused.timer);
+      expect(boundaryResult.state.activePlanGeneration, 3);
+      expect(boundaryResult.state.lastTaskEventSeq, 5);
+      expect(boundaryResult.state.lastTimerEventSeq, 5);
+      expect(boundaryResult.ackableEventSeq, 5);
+      expect(
+        boundaryResult.entries.single.disposition,
+        NativeEventDisposition.skippedUnmatchedOrStale,
+      );
+      expect(boundaryResult.entries.single.appliedTaskDomain, isFalse);
+      expect(boundaryResult.entries.single.appliedTimerDomain, isFalse);
+      expect(
+        boundaryResult.entries.single.reason,
+        contains('cannot be proven conservatively'),
+      );
+
+      final boundaryReplay = NativeEventReplayer.replayEvents(
+        baseState: boundaryResult.state,
+        events: [boundary],
+        settings: manualSettings,
+      );
+      expect(
+        boundaryReplay.entries.single.disposition,
+        NativeEventDisposition.skippedAlreadyApplied,
+      );
+
+      final exhausted = _deterministicEvent(
+        eventSeq: 5,
+        type: NativeEventType.planExhausted,
+        planGeneration: 3,
+        segmentIndex: 0,
+        expectedMode: TimerMode.pomodoro,
+        expectedCycleCount: 1,
+        scheduledAtMs: 1600000,
+      );
+      final exhaustedResult = NativeEventReplayer.replayEvents(
+        baseState: paused,
+        events: [exhausted],
+        settings: manualSettings,
+      );
+      // Zero guessed task or timer mutation; matching generation closes safely
+      // and watermark advances so journal cannot wedge.
+      expect(exhaustedResult.state.tasks, paused.tasks);
+      expect(exhaustedResult.state.timer, paused.timer);
+      expect(exhaustedResult.state.activePlanGeneration, PersistedAppState.noPlanGeneration);
+      expect(exhaustedResult.state.cancelledThroughPlanGeneration, 3);
+      expect(exhaustedResult.state.lastTaskEventSeq, 5);
+      expect(exhaustedResult.state.lastTimerEventSeq, 5);
+      expect(exhaustedResult.ackableEventSeq, 5);
+      expect(exhaustedResult.entries.single.appliedTaskDomain, isFalse);
+      expect(exhaustedResult.entries.single.appliedTimerDomain, isFalse);
+      expect(
+        exhaustedResult.entries.single.reason,
+        contains('task cutoff could not be proven after timer pause'),
+      );
+
+      final exhaustedReplay = NativeEventReplayer.replayEvents(
+        baseState: exhaustedResult.state,
+        events: [exhausted],
+        settings: manualSettings,
+      );
+      expect(
+        exhaustedReplay.entries.single.disposition,
+        NativeEventDisposition.skippedAlreadyApplied,
+      );
+    });
+
+    test('invalid planExhausted deterministic identity never closes activePlanGeneration', () {
+      final invalidCases = <String, NativeEventRecord>{
+        'blank planId': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-blank-plan',
+          type: NativeEventType.planExhausted,
+          planId: '   ',
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'padded planId': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-padded-plan',
+          type: NativeEventType.planExhausted,
+          planId: ' plan-1 ',
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'oversized planId': NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-long-plan',
+          type: NativeEventType.planExhausted,
+          planId: 'a' * (NativeJournalConstants.maxIdLength + 1),
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'blank segmentId': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-blank-seg',
+          type: NativeEventType.planExhausted,
+          planId: 'plan-1',
+          planGeneration: 3,
+          segmentId: '',
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'negative segmentIndex': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-neg-seg',
+          type: NativeEventType.planExhausted,
+          planId: 'plan-1',
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: -1,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'out-of-range segmentIndex': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-max-seg',
+          type: NativeEventType.planExhausted,
+          planId: 'plan-1',
+          planGeneration: 3,
+          segmentId: 'plan-1:128',
+          segmentIndex: NativeJournalConstants.maxSegmentIndex + 1,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'missing expectedMode': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-no-mode',
+          type: NativeEventType.planExhausted,
+          planId: 'plan-1',
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: 0,
+          expectedMode: null,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'negative expectedCycleCount': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-neg-cycle',
+          type: NativeEventType.planExhausted,
+          planId: 'plan-1',
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: -1,
+          scheduledAtMs: 1600000,
+          occurredAtMs: 1600000,
+        ),
+        'missing scheduledAtMs': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-no-sched',
+          type: NativeEventType.planExhausted,
+          planId: 'plan-1',
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: null,
+          occurredAtMs: 1600000,
+        ),
+        'negative scheduledAtMs': const NativeEventRecord(
+          eventSeq: 1,
+          eventId: 'pe-neg-sched',
+          type: NativeEventType.planExhausted,
+          planId: 'plan-1',
+          planGeneration: 3,
+          segmentId: 'plan-1:0',
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: -1,
+          occurredAtMs: 1600000,
+        ),
+      };
+
+      final paused = _pausedState(
+        activePlanGeneration: 3,
+        cancelledThroughPlanGeneration: 2,
+      );
+      final running = _runningPomodoro(
+        activePlanGeneration: 3,
+        cancelledThroughPlanGeneration: 2,
+      );
+
+      for (final entry in invalidCases.entries) {
+        expect(
+          NativeEventReplayer.hasValidDeterministicIdentity(entry.value),
+          isFalse,
+          reason: 'Expected invalid identity for ${entry.key}',
+        );
+        for (final state in [paused, running]) {
+          final result = NativeEventReplayer.replayEvents(
+            baseState: state,
+            events: [entry.value],
+            settings: manualSettings,
+          );
+          expect(
+            result.didApplyStateEvent,
+            isFalse,
+            reason: '${entry.key} must not mutate state',
+          );
+          expect(
+            result.state.activePlanGeneration,
+            3,
+            reason: '${entry.key} must not close activePlanGeneration',
+          );
+          expect(result.state.cancelledThroughPlanGeneration, 2);
+          expect(result.state.timer, state.timer);
+          expect(result.state.tasks, state.tasks);
+          expect(
+            result.entries.single.disposition,
+            NativeEventDisposition.skippedUnmatchedOrStale,
+          );
+          expect(
+            result.entries.single.reason,
+            contains('invalid deterministic terminal segment identity'),
+          );
+          expect(result.state.lastTaskEventSeq, 1);
+          expect(result.state.lastTimerEventSeq, 1);
+        }
+      }
+    });
+
+    test('mismatched valid-identity planExhausted while segment 0 is still running does not close activePlanGeneration', () {
+      final running = _runningPomodoro(
+        sessionStartMs: 100000,
+        sessionEndMs: 1600000,
+        checkpointMs: 130000,
+        cycleCount: 1,
+        mode: TimerMode.pomodoro,
+        activePlanGeneration: 3,
+        cancelledThroughPlanGeneration: 2,
+      );
+
+      final mismatches = <String, NativeEventRecord>{
+        'later segmentIndex': _deterministicEvent(
+          eventSeq: 1,
+          type: NativeEventType.planExhausted,
+          segmentIndex: 1,
+          expectedMode: TimerMode.shortBreak,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1900000,
+        ),
+        'wrong scheduledAtMs': _deterministicEvent(
+          eventSeq: 1,
+          type: NativeEventType.planExhausted,
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1599999,
+        ),
+        'wrong mode': _deterministicEvent(
+          eventSeq: 1,
+          type: NativeEventType.planExhausted,
+          segmentIndex: 0,
+          expectedMode: TimerMode.shortBreak,
+          expectedCycleCount: 1,
+          scheduledAtMs: 1600000,
+        ),
+        'wrong cycleCount': _deterministicEvent(
+          eventSeq: 1,
+          type: NativeEventType.planExhausted,
+          segmentIndex: 0,
+          expectedMode: TimerMode.pomodoro,
+          expectedCycleCount: 2,
+          scheduledAtMs: 1600000,
+        ),
+      };
+
+      for (final entry in mismatches.entries) {
+        final result = NativeEventReplayer.replayEvents(
+          baseState: running,
+          events: [entry.value],
+          settings: manualSettings,
+        );
+        expect(
+          result.didApplyStateEvent,
+          isFalse,
+          reason: '${entry.key} must not mutate running segment 0',
+        );
+        expect(
+          result.state.activePlanGeneration,
+          3,
+          reason: '${entry.key} must not close activePlanGeneration',
+        );
+        expect(result.state.cancelledThroughPlanGeneration, 2);
+        expect(result.state.timer, running.timer);
+        expect(result.state.tasks, running.tasks);
+        expect(
+          result.entries.single.disposition,
+          NativeEventDisposition.skippedUnmatchedOrStale,
+        );
+      }
+    });
+
+    test('valid planExhausted after segment-0 boundary has paused the timer closes activePlanGeneration without jumping mode or cycle', () {
+      final running = _runningPomodoro(
+        sessionStartMs: 100000,
+        sessionEndMs: 1600000,
+        checkpointMs: 130000,
+        cycleCount: 1,
+        mode: TimerMode.pomodoro,
+        activePlanGeneration: 3,
+        cancelledThroughPlanGeneration: 2,
+        tasks: [_makeTask(id: 't1', focusedMs: 10000)],
+      );
+
+      // Single-segment terminal planExhausted (segment 0).
+      final singleSegResult = NativeEventReplayer.replayEvents(
+        baseState: running,
+        events: [
+          _deterministicEvent(
+            eventSeq: 1,
+            type: NativeEventType.boundaryReached,
+            planGeneration: 3,
+            segmentIndex: 0,
+            expectedMode: TimerMode.pomodoro,
+            expectedCycleCount: 1,
+            scheduledAtMs: 1600000,
+          ),
+          _deterministicEvent(
+            eventSeq: 2,
+            type: NativeEventType.planExhausted,
+            planGeneration: 3,
+            segmentIndex: 0,
+            expectedMode: TimerMode.pomodoro,
+            expectedCycleCount: 1,
+            scheduledAtMs: 1600000,
+          ),
+        ],
+        settings: manualSettings,
+      );
+      expect(singleSegResult.state.timer.isRunning, isFalse);
+      expect(singleSegResult.state.timer.mode, TimerMode.pomodoro);
+      expect(singleSegResult.state.timer.cycleCount, 1);
+      expect(singleSegResult.state.timer.remainingSeconds, 0);
+      expect(singleSegResult.state.tasks.single.focusedMs, 1510000);
+      expect(
+        singleSegResult.state.activePlanGeneration,
+        PersistedAppState.noPlanGeneration,
+      );
+      expect(singleSegResult.state.cancelledThroughPlanGeneration, 3);
+      expect(singleSegResult.ackableEventSeq, 2);
+
+      // Multi-segment terminal planExhausted (segment 2) after segment-0 pause.
+      final multiSegResult = NativeEventReplayer.replayEvents(
+        baseState: running,
+        events: [
+          _deterministicEvent(
+            eventSeq: 1,
+            type: NativeEventType.boundaryReached,
+            planGeneration: 3,
+            segmentIndex: 0,
+            expectedMode: TimerMode.pomodoro,
+            expectedCycleCount: 1,
+            scheduledAtMs: 1600000,
+          ),
+          _deterministicEvent(
+            eventSeq: 2,
+            type: NativeEventType.planExhausted,
+            planGeneration: 3,
+            segmentIndex: 2,
+            expectedMode: TimerMode.longBreak,
+            expectedCycleCount: 4,
+            scheduledAtMs: 3600000,
+          ),
+        ],
+        settings: manualSettings,
+      );
+      expect(multiSegResult.state.timer.isRunning, isFalse);
+      expect(multiSegResult.state.timer.mode, TimerMode.pomodoro);
+      expect(multiSegResult.state.timer.cycleCount, 1);
+      expect(multiSegResult.state.timer.remainingSeconds, 0);
+      expect(multiSegResult.state.tasks.single.focusedMs, 1510000);
+      expect(
+        multiSegResult.state.activePlanGeneration,
+        PersistedAppState.noPlanGeneration,
+      );
+      expect(multiSegResult.state.cancelledThroughPlanGeneration, 3);
+      expect(multiSegResult.entries[1].disposition, NativeEventDisposition.applied);
+      expect(multiSegResult.entries[1].appliedTaskDomain, isFalse);
+      expect(multiSegResult.entries[1].appliedTimerDomain, isFalse);
+      expect(multiSegResult.ackableEventSeq, 2);
+    });
+  });
 }
