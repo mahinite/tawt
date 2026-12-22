@@ -193,6 +193,9 @@ class SharedPrefsAppStateStore implements AppStateStore {
         revision: current.revision + 1,
       );
       _assertValid(nextState);
+      if (loaded.isFound) {
+        _assertMonotonicProgress(current: loaded.state!, next: nextState);
+      }
       await _persistOrThrow(nextState);
       return nextState;
     });
@@ -233,6 +236,9 @@ class SharedPrefsAppStateStore implements AppStateStore {
       revision: nextRevision,
     );
     _assertValid(nextState);
+    if (loaded.isFound) {
+      _assertMonotonicProgress(current: loaded.state!, next: nextState);
+    }
     await _persistOrThrow(nextState);
     return nextState;
   }
@@ -254,6 +260,39 @@ class SharedPrefsAppStateStore implements AppStateStore {
     final error = PersistedAppState.validate(state);
     if (error != null) {
       throw StateError('Invalid PersistedAppState: $error');
+    }
+  }
+
+  void _assertMonotonicProgress({
+    required PersistedAppState current,
+    required PersistedAppState next,
+  }) {
+    if (next.lastTaskEventSeq < current.lastTaskEventSeq) {
+      throw StateError(
+        'Cannot regress lastTaskEventSeq '
+        '(${next.lastTaskEventSeq} < ${current.lastTaskEventSeq})',
+      );
+    }
+    if (next.lastTimerEventSeq < current.lastTimerEventSeq) {
+      throw StateError(
+        'Cannot regress lastTimerEventSeq '
+        '(${next.lastTimerEventSeq} < ${current.lastTimerEventSeq})',
+      );
+    }
+    if (next.cancelledThroughPlanGeneration <
+        current.cancelledThroughPlanGeneration) {
+      throw StateError(
+        'Cannot regress cancelledThroughPlanGeneration '
+        '(${next.cancelledThroughPlanGeneration} < '
+        '${current.cancelledThroughPlanGeneration})',
+      );
+    }
+    if (next.highestKnownPlanGeneration < current.highestKnownPlanGeneration) {
+      throw StateError(
+        'Cannot regress highestKnownPlanGeneration '
+        '(${next.highestKnownPlanGeneration} < '
+        '${current.highestKnownPlanGeneration})',
+      );
     }
   }
 

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 
 import '../../core/constants/app_constants.dart';
@@ -194,10 +196,17 @@ final class PersistedAppState {
     required List<Task> tasks,
     this.activeInterval,
     required this.timer,
+    this.activePlanGeneration = noPlanGeneration,
+    this.cancelledThroughPlanGeneration = noPlanGeneration,
+    this.lastTaskEventSeq = 0,
+    this.lastTimerEventSeq = 0,
   }) : tasks = List<Task>.unmodifiable(tasks);
 
-  static const int currentSchemaVersion = 2;
-  static const String storageKey = 'tawt-state-v2';
+  static const int currentSchemaVersion = 3;
+  static const String storageKey = 'tawt-state-v3';
+  static const int v2SchemaVersion = 2;
+  static const String v2StorageKey = 'tawt-state-v2';
+  static const int noPlanGeneration = -1;
 
   final int schemaVersion;
   final int revision;
@@ -205,6 +214,10 @@ final class PersistedAppState {
   final List<Task> tasks;
   final ActiveIntervalRecord? activeInterval;
   final PersistedTimerRecord timer;
+  final int activePlanGeneration;
+  final int cancelledThroughPlanGeneration;
+  final int lastTaskEventSeq;
+  final int lastTimerEventSeq;
 
   factory PersistedAppState.initial({
     int pomodoroMinutes = 25,
@@ -225,8 +238,20 @@ final class PersistedAppState {
         cycleCount: 0,
         remainingSeconds: safeMinutes * 60,
       ),
+      activePlanGeneration: noPlanGeneration,
+      cancelledThroughPlanGeneration: noPlanGeneration,
+      lastTaskEventSeq: 0,
+      lastTimerEventSeq: 0,
     );
   }
+
+  /// Highest native event sequence durably applied/consumed across both task
+  /// and timer domains. Never acknowledge past this value.
+  int get ackableEventSeq => math.min(lastTaskEventSeq, lastTimerEventSeq);
+
+  /// Highest plan generation known to this aggregate (active or cancelled).
+  int get highestKnownPlanGeneration =>
+      math.max(activePlanGeneration, cancelledThroughPlanGeneration);
 
   List<Task> get pendingTasks {
     final copy = [...tasks];
@@ -246,6 +271,10 @@ final class PersistedAppState {
     List<Task>? tasks,
     ActiveIntervalRecord? Function()? activeInterval,
     PersistedTimerRecord? timer,
+    int? activePlanGeneration,
+    int? cancelledThroughPlanGeneration,
+    int? lastTaskEventSeq,
+    int? lastTimerEventSeq,
   }) {
     return PersistedAppState(
       schemaVersion: schemaVersion ?? this.schemaVersion,
@@ -256,6 +285,11 @@ final class PersistedAppState {
       activeInterval:
           activeInterval != null ? activeInterval() : this.activeInterval,
       timer: timer ?? this.timer,
+      activePlanGeneration: activePlanGeneration ?? this.activePlanGeneration,
+      cancelledThroughPlanGeneration:
+          cancelledThroughPlanGeneration ?? this.cancelledThroughPlanGeneration,
+      lastTaskEventSeq: lastTaskEventSeq ?? this.lastTaskEventSeq,
+      lastTimerEventSeq: lastTimerEventSeq ?? this.lastTimerEventSeq,
     );
   }
 
@@ -266,6 +300,10 @@ final class PersistedAppState {
         'tasks': tasks.map((t) => t.toJson()).toList(growable: false),
         'activeInterval': activeInterval?.toJson(),
         'timer': timer.toJson(),
+        'activePlanGeneration': activePlanGeneration,
+        'cancelledThroughPlanGeneration': cancelledThroughPlanGeneration,
+        'lastTaskEventSeq': lastTaskEventSeq,
+        'lastTimerEventSeq': lastTimerEventSeq,
       };
 
   /// Returns a validation error message if [state] violates any aggregate
@@ -276,6 +314,22 @@ final class PersistedAppState {
     }
     if (state.revision < 0) {
       return 'revision must be non-negative';
+    }
+    if (state.activePlanGeneration < noPlanGeneration) {
+      return 'activePlanGeneration must be >= $noPlanGeneration';
+    }
+    if (state.cancelledThroughPlanGeneration < noPlanGeneration) {
+      return 'cancelledThroughPlanGeneration must be >= $noPlanGeneration';
+    }
+    if (state.activePlanGeneration != noPlanGeneration &&
+        state.activePlanGeneration <= state.cancelledThroughPlanGeneration) {
+      return 'activePlanGeneration must be > cancelledThroughPlanGeneration when active';
+    }
+    if (state.lastTaskEventSeq < 0) {
+      return 'lastTaskEventSeq must be non-negative';
+    }
+    if (state.lastTimerEventSeq < 0) {
+      return 'lastTimerEventSeq must be non-negative';
     }
     if (state.timer.cycleCount < 0) {
       return 'timer.cycleCount must be non-negative';
@@ -388,10 +442,11 @@ final class PersistedAppState {
     return null;
   }
 
-  /// Strictly parses and validates a persisted JSON aggregate.
+  /// Strictly parses and validates a persisted v3 JSON aggregate.
   ///
-  /// Returns `null` for unsupported schema versions, missing required fields,
-  /// invalid types, or contradictory timer/task/interval invariants.
+  /// Returns `null` for unsupported schema versions (including v2), missing
+  /// required fields, invalid types, or contradictory timer/task/interval or
+  /// background-generation/watermark invariants.
   static PersistedAppState? tryFromJson(Object? raw) {
     if (raw is! Map<String, dynamic>) return null;
 
@@ -400,6 +455,67 @@ final class PersistedAppState {
       return null;
     }
 
+    final activePlanGeneration = raw['activePlanGeneration'];
+    if (activePlanGeneration is! int ||
+        activePlanGeneration < noPlanGeneration) {
+      return null;
+    }
+
+    final cancelledThroughPlanGeneration =
+        raw['cancelledThroughPlanGeneration'];
+    if (cancelledThroughPlanGeneration is! int ||
+        cancelledThroughPlanGeneration < noPlanGeneration) {
+      return null;
+    }
+
+    final lastTaskEventSeq = raw['lastTaskEventSeq'];
+    if (lastTaskEventSeq is! int || lastTaskEventSeq < 0) {
+      return null;
+    }
+
+    final lastTimerEventSeq = raw['lastTimerEventSeq'];
+    if (lastTimerEventSeq is! int || lastTimerEventSeq < 0) {
+      return null;
+    }
+
+    return _tryParseAggregateBody(
+      raw,
+      activePlanGeneration: activePlanGeneration,
+      cancelledThroughPlanGeneration: cancelledThroughPlanGeneration,
+      lastTaskEventSeq: lastTaskEventSeq,
+      lastTimerEventSeq: lastTimerEventSeq,
+    );
+  }
+
+  /// Strictly parses a read-only legacy v2 aggregate (`tawt-state-v2`) and
+  /// lifts it into an in-memory v3 [PersistedAppState] with safe defaults for
+  /// the four background-recovery fields (`-1`, `-1`, `0`, `0`).
+  ///
+  /// Returns `null` if [raw] is not a valid `schemaVersion == 2` aggregate.
+  static PersistedAppState? tryFromV2Json(Object? raw) {
+    if (raw is! Map<String, dynamic>) return null;
+
+    final schemaVersion = raw['schemaVersion'];
+    if (schemaVersion is! int || schemaVersion != v2SchemaVersion) {
+      return null;
+    }
+
+    return _tryParseAggregateBody(
+      raw,
+      activePlanGeneration: noPlanGeneration,
+      cancelledThroughPlanGeneration: noPlanGeneration,
+      lastTaskEventSeq: 0,
+      lastTimerEventSeq: 0,
+    );
+  }
+
+  static PersistedAppState? _tryParseAggregateBody(
+    Map<String, dynamic> raw, {
+    required int activePlanGeneration,
+    required int cancelledThroughPlanGeneration,
+    required int lastTaskEventSeq,
+    required int lastTimerEventSeq,
+  }) {
     final revision = raw['revision'];
     if (revision is! int || revision < 0) return null;
 
@@ -436,12 +552,16 @@ final class PersistedAppState {
     if (timer == null) return null;
 
     final candidate = PersistedAppState(
-      schemaVersion: schemaVersion,
+      schemaVersion: currentSchemaVersion,
       revision: revision,
       checkpointMs: checkpointMs,
       tasks: tasks,
       activeInterval: activeInterval,
       timer: timer,
+      activePlanGeneration: activePlanGeneration,
+      cancelledThroughPlanGeneration: cancelledThroughPlanGeneration,
+      lastTaskEventSeq: lastTaskEventSeq,
+      lastTimerEventSeq: lastTimerEventSeq,
     );
 
     if (validate(candidate) != null) return null;
@@ -531,7 +651,12 @@ final class PersistedAppState {
             other.checkpointMs == checkpointMs &&
             _listEquals(other.tasks, tasks) &&
             other.activeInterval == activeInterval &&
-            other.timer == timer;
+            other.timer == timer &&
+            other.activePlanGeneration == activePlanGeneration &&
+            other.cancelledThroughPlanGeneration ==
+                cancelledThroughPlanGeneration &&
+            other.lastTaskEventSeq == lastTaskEventSeq &&
+            other.lastTimerEventSeq == lastTimerEventSeq;
   }
 
   @override
@@ -542,13 +667,21 @@ final class PersistedAppState {
         Object.hashAll(tasks),
         activeInterval,
         timer,
+        activePlanGeneration,
+        cancelledThroughPlanGeneration,
+        lastTaskEventSeq,
+        lastTimerEventSeq,
       );
 
   @override
   String toString() =>
       'PersistedAppState(schemaVersion: $schemaVersion, revision: $revision, '
       'checkpointMs: $checkpointMs, tasks: ${tasks.length}, '
-      'activeInterval: $activeInterval, timer: $timer)';
+      'activeInterval: $activeInterval, timer: $timer, '
+      'activePlanGeneration: $activePlanGeneration, '
+      'cancelledThroughPlanGeneration: $cancelledThroughPlanGeneration, '
+      'lastTaskEventSeq: $lastTaskEventSeq, '
+      'lastTimerEventSeq: $lastTimerEventSeq)';
 }
 
 bool _isValidTimerModeId(String id) {

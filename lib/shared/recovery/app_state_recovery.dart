@@ -19,9 +19,11 @@ enum RecoveryOutcome {
   initializedEmpty,
   cleanPaused,
   recoveredFromRunningAggregate,
+  migratedFromV2Aggregate,
   migratedPrePhase1,
   migratedFromValidPhase1Checkpoint,
   migratedConservativelyFromMismatchedPhase1,
+  recoveredFromCorruptAggregateWithV2Fallback,
   recoveredFromCorruptAggregateWithLegacyTasks,
   recoveredFromCorruptAggregateClean,
 }
@@ -31,6 +33,7 @@ enum RecoveryOutcome {
 @immutable
 final class LegacyPersistedData {
   const LegacyPersistedData({
+    this.rawV2AggregateJson,
     this.rawTasksJson,
     this.rawTimerJson,
     this.rawCheckpointJson,
@@ -38,6 +41,7 @@ final class LegacyPersistedData {
 
   factory LegacyPersistedData.fromBackend(KeyValueStorageBackend backend) {
     return LegacyPersistedData(
+      rawV2AggregateJson: backend.readString(PersistedAppState.v2StorageKey),
       rawTasksJson: backend.readString(SharedPrefsTaskRepository.storageKey),
       rawTimerJson: backend.readString(SharedPrefsTimerRepository.storageKey),
       rawCheckpointJson:
@@ -45,11 +49,13 @@ final class LegacyPersistedData {
     );
   }
 
+  final String? rawV2AggregateJson;
   final String? rawTasksJson;
   final String? rawTimerJson;
   final String? rawCheckpointJson;
 
   bool get hasAnyData =>
+      _isNonEmpty(rawV2AggregateJson) ||
       _isNonEmpty(rawTasksJson) ||
       _isNonEmpty(rawTimerJson) ||
       _isNonEmpty(rawCheckpointJson);
@@ -146,6 +152,14 @@ abstract final class AppStateRecoveryResolver {
       );
     }
 
+    final migratedV2 = _parseLegacyV2Aggregate(legacyData.rawV2AggregateJson);
+    if (migratedV2 != null) {
+      return _migrateFromV2(
+        v2Aggregate: migratedV2,
+        settings: settings,
+      );
+    }
+
     return _migrateFromLegacy(
       legacyData: legacyData,
       settings: settings,
@@ -183,17 +197,39 @@ abstract final class AppStateRecoveryResolver {
     );
   }
 
-  static AppStateRecoveryResolution _resolveFromValidAggregate({
+  /// Pure helper that conservatively pauses a running [aggregate] at
+  /// `min(checkpointMs, sessionEndMs)`, sharing that cutoff between timer
+  /// remaining seconds and task focus accounting while strictly preserving all
+  /// four v3 background-recovery fields (`activePlanGeneration`,
+  /// `cancelledThroughPlanGeneration`, `lastTaskEventSeq`, `lastTimerEventSeq`).
+  static ({
+    PersistedAppState state,
+    int? effectiveCutoffMs,
+    List<String> newlyExpiredTaskIds,
+    String? diagnostics,
+  }) conservativePauseFromAggregate({
     required PersistedAppState aggregate,
     required Settings settings,
+    int? revisionOverride,
   }) {
+    final nextRevision = revisionOverride ?? (aggregate.revision + 1);
+
     if (!aggregate.timer.isRunning) {
-      return AppStateRecoveryResolution(
-        outcome: RecoveryOutcome.cleanPaused,
-        state: aggregate,
+      return (
+        state: aggregate.copyWith(
+          schemaVersion: PersistedAppState.currentSchemaVersion,
+          revision: nextRevision,
+          checkpointMs: () => null,
+          activeInterval: () => null,
+          timer: aggregate.timer.copyWith(
+            isRunning: false,
+            sessionStartMs: () => null,
+            sessionEndMs: () => null,
+          ),
+        ),
         effectiveCutoffMs: null,
         newlyExpiredTaskIds: const <String>[],
-        needsPersist: false,
+        diagnostics: null,
       );
     }
 
@@ -202,7 +238,8 @@ abstract final class AppStateRecoveryResolver {
     if (checkpointMs == null || sessionEndMs == null) {
       // Defensive guard against in-memory unvalidated instances.
       final paused = aggregate.copyWith(
-        revision: aggregate.revision + 1,
+        schemaVersion: PersistedAppState.currentSchemaVersion,
+        revision: nextRevision,
         checkpointMs: () => null,
         activeInterval: () => null,
         timer: aggregate.timer.copyWith(
@@ -211,12 +248,10 @@ abstract final class AppStateRecoveryResolver {
           sessionEndMs: () => null,
         ),
       );
-      return AppStateRecoveryResolution(
-        outcome: RecoveryOutcome.recoveredFromRunningAggregate,
+      return (
         state: paused,
         effectiveCutoffMs: null,
         newlyExpiredTaskIds: const <String>[],
-        needsPersist: true,
         diagnostics: 'Running aggregate lacked checkpointMs or sessionEndMs',
       );
     }
@@ -233,11 +268,12 @@ abstract final class AppStateRecoveryResolver {
       cutoffMs: effectiveCutoffMs,
     );
 
-    final recoveredState = PersistedAppState(
-      revision: aggregate.revision + 1,
-      checkpointMs: null,
+    final recoveredState = aggregate.copyWith(
+      schemaVersion: PersistedAppState.currentSchemaVersion,
+      revision: nextRevision,
+      checkpointMs: () => null,
       tasks: taskRecovery.tasks,
-      activeInterval: null,
+      activeInterval: () => null,
       timer: PersistedTimerRecord(
         mode: aggregate.timer.mode,
         isRunning: false,
@@ -246,12 +282,60 @@ abstract final class AppStateRecoveryResolver {
       ),
     );
 
-    return AppStateRecoveryResolution(
-      outcome: RecoveryOutcome.recoveredFromRunningAggregate,
+    return (
       state: recoveredState,
       effectiveCutoffMs: effectiveCutoffMs,
       newlyExpiredTaskIds: taskRecovery.newlyExpiredTaskIds,
+      diagnostics: null,
+    );
+  }
+
+  static AppStateRecoveryResolution _resolveFromValidAggregate({
+    required PersistedAppState aggregate,
+    required Settings settings,
+  }) {
+    if (!aggregate.timer.isRunning) {
+      return AppStateRecoveryResolution(
+        outcome: RecoveryOutcome.cleanPaused,
+        state: aggregate,
+        effectiveCutoffMs: null,
+        newlyExpiredTaskIds: const <String>[],
+        needsPersist: false,
+      );
+    }
+
+    final paused = conservativePauseFromAggregate(
+      aggregate: aggregate,
+      settings: settings,
+    );
+
+    return AppStateRecoveryResolution(
+      outcome: RecoveryOutcome.recoveredFromRunningAggregate,
+      state: paused.state,
+      effectiveCutoffMs: paused.effectiveCutoffMs,
+      newlyExpiredTaskIds: paused.newlyExpiredTaskIds,
       needsPersist: true,
+      diagnostics: paused.diagnostics,
+    );
+  }
+
+  static AppStateRecoveryResolution _migrateFromV2({
+    required PersistedAppState v2Aggregate,
+    required Settings settings,
+  }) {
+    final paused = conservativePauseFromAggregate(
+      aggregate: v2Aggregate,
+      settings: settings,
+      revisionOverride: math.max(v2Aggregate.revision + 1, 1),
+    );
+
+    return AppStateRecoveryResolution(
+      outcome: RecoveryOutcome.migratedFromV2Aggregate,
+      state: paused.state,
+      effectiveCutoffMs: paused.effectiveCutoffMs,
+      newlyExpiredTaskIds: paused.newlyExpiredTaskIds,
+      needsPersist: true,
+      diagnostics: paused.diagnostics,
     );
   }
 
@@ -259,6 +343,24 @@ abstract final class AppStateRecoveryResolver {
     required LegacyPersistedData legacyData,
     required Settings settings,
   }) {
+    final v2Fallback = _parseLegacyV2Aggregate(legacyData.rawV2AggregateJson);
+    if (v2Fallback != null) {
+      final paused = conservativePauseFromAggregate(
+        aggregate: v2Fallback,
+        settings: settings,
+        revisionOverride: math.max(v2Fallback.revision + 1, 1),
+      );
+      return AppStateRecoveryResolution(
+        outcome: RecoveryOutcome.recoveredFromCorruptAggregateWithV2Fallback,
+        state: paused.state,
+        effectiveCutoffMs: paused.effectiveCutoffMs,
+        newlyExpiredTaskIds: paused.newlyExpiredTaskIds,
+        needsPersist: true,
+        diagnostics:
+            'v3 aggregate corrupt; recovered conservatively from valid read-only tawt-state-v2',
+      );
+    }
+
     final legacyTasks = _parseLegacyTasks(legacyData.rawTasksJson);
     final legacyTimer = _parseLegacyTimer(legacyData.rawTimerJson);
 
@@ -635,6 +737,16 @@ abstract final class AppStateRecoveryResolver {
       tasks: updatedTasks,
       newlyExpiredTaskIds: result.newlyExpiredTaskIds,
     );
+  }
+
+  static PersistedAppState? _parseLegacyV2Aggregate(String? raw) {
+    if (!_isNonEmpty(raw)) return null;
+    try {
+      final decoded = jsonDecode(raw!);
+      return PersistedAppState.tryFromV2Json(decoded);
+    } catch (_) {
+      return null;
+    }
   }
 
   static _ParsedLegacyTasks? _parseLegacyTasks(String? raw) {
