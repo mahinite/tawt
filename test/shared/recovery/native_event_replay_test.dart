@@ -936,7 +936,12 @@ void main() {
   });
 
   group('Focused C2 correction: independent watermark recovery & planExhausted bounds', () {
-    test('timer watermark ahead of task watermark on running provable segment 0 flushes tasks once and clears activeInterval', () {
+    test('contradictory timer watermark ahead of task watermark while exact segment 0 is still running fails conservatively', () {
+      // Unreachable from valid NativeEventReplayer transitions because applying
+      // a boundary to the timer domain always pauses it and clears session
+      // timestamps/activeInterval. If encountered via skew/corruption, replay
+      // must skip mutation rather than crediting task time on a contradictory
+      // state, advance lastTaskEventSeq, and stay idempotent on replay.
       final base = _runningPomodoro(
         sessionStartMs: 100000,
         sessionEndMs: 1600000,
@@ -945,7 +950,7 @@ void main() {
         lastTimerEventSeq: 5,
         tasks: [_makeTask(id: 't1', focusedMs: 10000)],
       );
-      final event = _deterministicEvent(
+      final boundary = _deterministicEvent(
         eventSeq: 5,
         type: NativeEventType.boundaryReached,
         planGeneration: 3,
@@ -955,42 +960,71 @@ void main() {
         scheduledAtMs: 1600000,
       );
 
-      final first = NativeEventReplayer.replayEvents(
+      final firstBoundary = NativeEventReplayer.replayEvents(
         baseState: base,
-        events: [event],
+        events: [boundary],
         settings: manualSettings,
       );
-
-      expect(first.changed, isTrue);
-      expect(first.didApplyStateEvent, isTrue);
-      expect(first.effectiveCutoffMs, 1600000);
-      expect(first.entries.single.disposition, NativeEventDisposition.applied);
-      expect(first.entries.single.appliedTaskDomain, isTrue);
-      expect(first.entries.single.appliedTimerDomain, isFalse);
-      // Task flushed from anchor 100000 to sessionEndMs 1600000 (+1500000ms).
-      expect(first.state.tasks.single.focusedMs, 1510000);
-      expect(first.state.activeInterval, isNull);
-      // Timer untouched because lastTimerEventSeq already covered event 5.
-      expect(first.state.timer, base.timer);
-      expect(first.state.lastTaskEventSeq, 5);
-      expect(first.state.lastTimerEventSeq, 5);
-      expect(first.ackableEventSeq, 5);
-      expect(PersistedAppState.validate(first.state), isNull);
-
-      final second = NativeEventReplayer.replayEvents(
-        baseState: first.state,
-        events: [event],
-        settings: manualSettings,
-      );
-      expect(second.changed, isFalse);
-      expect(second.didApplyStateEvent, isFalse);
-      expect(second.state, first.state);
+      expect(firstBoundary.didApplyStateEvent, isFalse);
+      expect(firstBoundary.effectiveCutoffMs, isNull);
       expect(
-        second.entries.single.disposition,
+        firstBoundary.entries.single.disposition,
+        NativeEventDisposition.skippedUnmatchedOrStale,
+      );
+      expect(firstBoundary.entries.single.appliedTaskDomain, isFalse);
+      expect(firstBoundary.entries.single.appliedTimerDomain, isFalse);
+      expect(firstBoundary.entries.single.reason, contains('Contradictory state'));
+      expect(firstBoundary.state.tasks, base.tasks);
+      expect(firstBoundary.state.activeInterval, base.activeInterval);
+      expect(firstBoundary.state.timer, base.timer);
+      expect(firstBoundary.state.activePlanGeneration, 3);
+      expect(firstBoundary.state.lastTaskEventSeq, 5);
+      expect(firstBoundary.state.lastTimerEventSeq, 5);
+      expect(firstBoundary.ackableEventSeq, 5);
+
+      final secondBoundary = NativeEventReplayer.replayEvents(
+        baseState: firstBoundary.state,
+        events: [boundary],
+        settings: manualSettings,
+      );
+      expect(secondBoundary.changed, isFalse);
+      expect(secondBoundary.state, firstBoundary.state);
+      expect(
+        secondBoundary.entries.single.disposition,
         NativeEventDisposition.skippedAlreadyApplied,
       );
-      expect(second.entries.single.appliedTaskDomain, isFalse);
-      expect(second.entries.single.appliedTimerDomain, isFalse);
+
+      final exhausted = _deterministicEvent(
+        eventSeq: 5,
+        type: NativeEventType.planExhausted,
+        planGeneration: 3,
+        segmentIndex: 0,
+        expectedMode: TimerMode.pomodoro,
+        expectedCycleCount: 1,
+        scheduledAtMs: 1600000,
+      );
+      final exhaustedResult = NativeEventReplayer.replayEvents(
+        baseState: base,
+        events: [exhausted],
+        settings: manualSettings,
+      );
+      expect(exhaustedResult.didApplyStateEvent, isFalse);
+      expect(exhaustedResult.state.tasks, base.tasks);
+      expect(exhaustedResult.state.activeInterval, base.activeInterval);
+      expect(exhaustedResult.state.timer, base.timer);
+      expect(exhaustedResult.state.activePlanGeneration, 3);
+      expect(exhaustedResult.state.cancelledThroughPlanGeneration, 2);
+      expect(exhaustedResult.state.lastTaskEventSeq, 5);
+      expect(exhaustedResult.state.lastTimerEventSeq, 5);
+      expect(exhaustedResult.ackableEventSeq, 5);
+      expect(
+        exhaustedResult.entries.single.disposition,
+        NativeEventDisposition.skippedUnmatchedOrStale,
+      );
+      expect(
+        exhaustedResult.entries.single.reason,
+        contains('Contradictory state'),
+      );
     });
 
     test('task watermark ahead of timer watermark pauses timer without double-counting tasks and is idempotent', () {
@@ -1051,6 +1085,23 @@ void main() {
       );
       expect(second.entries.single.appliedTaskDomain, isFalse);
       expect(second.entries.single.appliedTimerDomain, isFalse);
+
+      // Realistic variant where the task domain already cleared activeInterval.
+      final clearedIntervalBase = base.copyWith(activeInterval: () => null);
+      expect(PersistedAppState.validate(clearedIntervalBase), isNull);
+      final clearedIntervalResult = NativeEventReplayer.replayEvents(
+        baseState: clearedIntervalBase,
+        events: [event],
+        settings: manualSettings,
+      );
+      expect(clearedIntervalResult.entries.single.appliedTaskDomain, isFalse);
+      expect(clearedIntervalResult.entries.single.appliedTimerDomain, isTrue);
+      expect(clearedIntervalResult.state.tasks.single.focusedMs, 1510000);
+      expect(clearedIntervalResult.state.timer.isRunning, isFalse);
+      expect(clearedIntervalResult.state.timer.remainingSeconds, 0);
+      expect(clearedIntervalResult.state.lastTaskEventSeq, 5);
+      expect(clearedIntervalResult.state.lastTimerEventSeq, 5);
+      expect(clearedIntervalResult.ackableEventSeq, 5);
     });
 
     test('unprovable task cutoff after timer already paused fails conservatively without guessing focus time', () {

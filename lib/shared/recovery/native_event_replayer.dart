@@ -114,10 +114,16 @@ abstract final class NativeEventReplayer {
   /// identity (`planId`, `planGeneration`, `segmentId`, `segmentIndex`,
   /// `expectedMode`, `expectedCycleCount`, `scheduledAtMs`).
   ///
-  /// Note: `PersistedAppState` v3 intentionally does not store `planId` or
-  /// `finalSegmentIndex`, so Stage C enforces Stage B's structural bounds here
-  /// and relies on Stage B's `AcceptedPlanState` for `planId` and
-  /// `finalSegmentIndex` enforcement at append time.
+  /// Trust boundary: `PersistedAppState` v3 intentionally does not store
+  /// `planId` or `finalSegmentIndex`. Dart therefore does **not** independently
+  /// validate `planId` equality or `segmentIndex == finalSegmentIndex` when a
+  /// `planExhausted` event arrives after segment 0 has paused. Instead, Dart
+  /// enforces Stage B's structural field bounds here and relies on Stage B's
+  /// append-time `AcceptedPlanState.applyEvent` guarantee
+  /// (`NativeEventModels.kt:414-440`) that `planExhausted` was accepted only
+  /// when `planId` matched the registered plan, `segmentIndex == finalSegmentIndex`,
+  /// `lastAcceptedBoundarySegmentIndex == finalSegmentIndex`, and
+  /// `planExhaustedAccepted == false`.
   static bool hasValidDeterministicIdentity(NativeEventRecord event) {
     if (!event.type.isDeterministicPlanEvent) return false;
     final planId = event.planId;
@@ -433,6 +439,26 @@ abstract final class NativeEventReplayer {
           );
         }
 
+        if (needTask && !needTimer) {
+          // Unreachable from valid NativeEventReplayer transitions: applying
+          // a boundary to the timer domain always pauses it and clears
+          // sessionStartMs/sessionEndMs/activeInterval. If a corrupt or
+          // externally skewed snapshot claims lastTimerEventSeq >= seq while
+          // still running exact segment 0, fail conservatively instead of
+          // mutating task time on a contradictory state.
+          return _EventStepResult(
+            state: working,
+            disposition: NativeEventDisposition.skippedUnmatchedOrStale,
+            appliedTaskDomain: false,
+            appliedTimerDomain: false,
+            mutatedDomainOrGeneration: false,
+            reason:
+                'Contradictory state: timer watermark already covers eventSeq '
+                '${event.eventSeq} while exact segment 0 is still running; '
+                'skipping task mutation conservatively',
+          );
+        }
+
         final endMs = working.timer.sessionEndMs!;
         final cutoffMs = endMs; // Proven == event.scheduledAtMs!
         var next = working;
@@ -452,8 +478,6 @@ abstract final class NativeEventReplayer {
           );
           next = next.copyWith(
             tasks: taskRecovery.tasks,
-            // Clear activeInterval once flushed so a task-only recovery while
-            // timer watermark is already ahead cannot double-apply.
             activeInterval: () => null,
           );
           expired = taskRecovery.newlyExpiredTaskIds;
@@ -497,6 +521,22 @@ abstract final class NativeEventReplayer {
             event.planGeneration == next.activePlanGeneration &&
             event.planGeneration! > next.cancelledThroughPlanGeneration;
 
+        if (matchedExactSegment0 && needTask && !needTimer) {
+          // Same contradictory-state guard as boundaryReached: a timer that
+          // truly applied this terminal event must already be paused.
+          return _EventStepResult(
+            state: working,
+            disposition: NativeEventDisposition.skippedUnmatchedOrStale,
+            appliedTaskDomain: false,
+            appliedTimerDomain: false,
+            mutatedDomainOrGeneration: false,
+            reason:
+                'Contradictory state: timer watermark already covers eventSeq '
+                '${event.eventSeq} while exact segment 0 is still running; '
+                'skipping task mutation and generation closure conservatively',
+          );
+        }
+
         if (matchedExactSegment0) {
           final endMs = next.timer.sessionEndMs!;
           cutoffMs = endMs; // Proven == event.scheduledAtMs!
@@ -536,10 +576,18 @@ abstract final class NativeEventReplayer {
         }
 
         // Only close the matching active generation when terminal identity is
-        // Stage B–valid and either the timer is already paused (e.g., segment 0
-        // boundary already processed) or this event matched active segment 0.
-        // Never allow an invalid or mismatched planExhausted to close a running
-        // segment 0 or jump a paused segment 0 to a later segment's mode/cycle.
+        // structurally valid and either the timer is already paused (e.g.,
+        // segment 0 boundary already processed) or this event matched active
+        // segment 0. Never allow an invalid or mismatched planExhausted to
+        // close a running segment 0 or jump a paused segment 0 to a later
+        // segment's mode/cycle.
+        //
+        // Trust boundary: v3 does not store `planId` or `finalSegmentIndex`,
+        // so Dart does NOT independently verify `planId` equality or that
+        // `event.segmentIndex == finalSegmentIndex` when the timer is already
+        // paused. Closure relies on Stage B's append-time `AcceptedPlanState`
+        // guarantee that `planExhausted` is accepted only at the registered
+        // final segment after its final `boundaryReached`.
         final eventGen = event.planGeneration;
         final canCloseGeneration = validIdentity &&
             eventGen != null &&
