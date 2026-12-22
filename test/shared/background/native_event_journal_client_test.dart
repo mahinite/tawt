@@ -300,6 +300,69 @@ void main() {
           ),
         ),
       );
+
+      // Readable status with pendingCount > maxEvents rejected.
+      setMockHandler((_) async => <Object?, Object?>{
+            'schemaVersion': 1,
+            'health': 'full',
+            'pendingCount': 513,
+            'fileSizeBytes': 1024,
+            'maxEvents': 512,
+            'maxBytes': 524288,
+            'lastAssignedEventSeq': 513,
+            'lastAckedEventSeq': 0,
+            'acceptedPlanGeneration': 7,
+            'errorCode': null,
+            'errorMessage': null,
+          });
+      await expectLater(
+        client.getJournalStatus(),
+        throwsA(
+          isA<NativeEventBridgeException>().having(
+            (e) => e.errorCode,
+            'errorCode',
+            NativeJournalErrorCode.malformedResponse,
+          ),
+        ),
+      );
+    });
+
+    test('parses readable healthy and full getJournalStatus with acceptedPlanGeneration', () async {
+      setMockHandler((_) async => <Object?, Object?>{
+            'schemaVersion': 1,
+            'health': 'healthy',
+            'pendingCount': 0,
+            'fileSizeBytes': 0,
+            'maxEvents': 512,
+            'maxBytes': 524288,
+            'lastAssignedEventSeq': 0,
+            'lastAckedEventSeq': 0,
+            'acceptedPlanGeneration': -1,
+            'errorCode': null,
+            'errorMessage': null,
+          });
+      final emptyStatus = await client.getJournalStatus();
+      expect(emptyStatus.health, NativeJournalHealth.healthy);
+      expect(emptyStatus.acceptedPlanGeneration, -1);
+      expect(emptyStatus.errorCode, isNull);
+
+      setMockHandler((_) async => <Object?, Object?>{
+            'schemaVersion': 1,
+            'health': 'full',
+            'pendingCount': 512,
+            'fileSizeBytes': 90000,
+            'maxEvents': 512,
+            'maxBytes': 524288,
+            'lastAssignedEventSeq': 512,
+            'lastAckedEventSeq': 0,
+            'acceptedPlanGeneration': 9,
+            'errorCode': null,
+            'errorMessage': null,
+          });
+      final fullStatus = await client.getJournalStatus();
+      expect(fullStatus.health, NativeJournalHealth.full);
+      expect(fullStatus.pendingCount, 512);
+      expect(fullStatus.acceptedPlanGeneration, 9);
     });
 
     test('maps all approved PlatformException codes and MissingPluginException', () async {

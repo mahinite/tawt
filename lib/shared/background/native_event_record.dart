@@ -574,6 +574,12 @@ final class NativeJournalStatus {
           '$context.pendingCount ($pendingCount) does not match lastAssigned - lastAcked (${lastAssigned - lastAcked})',
         );
       }
+      if (pendingCount > maxEvents ||
+          pendingCount > NativeJournalConstants.maxPendingEvents) {
+        throw _malformed(
+          '$context.pendingCount ($pendingCount) exceeds maximum ($maxEvents)',
+        );
+      }
       if (acceptedGen < -1) {
         throw _malformed(
           '$context.acceptedPlanGeneration must be >= -1, got $acceptedGen',
