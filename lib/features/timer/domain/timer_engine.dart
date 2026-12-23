@@ -205,6 +205,12 @@ class TimerEngine {
     }
   }
 
+  /// Stops the periodic foreground tick timer without mutating state or
+  /// firing schedule callbacks. Idempotent and safe when already stopped.
+  void stopTicker() {
+    _clearTicker();
+  }
+
   void dispose() {
     _disposed = true;
     _clearTicker();

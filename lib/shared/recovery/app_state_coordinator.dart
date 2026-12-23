@@ -57,6 +57,7 @@ class AppStateCoordinator {
 
   static const Duration defaultJournalCallTimeout = Duration(seconds: 2);
   static const int defaultMaxConsistencyAttempts = 3;
+  static const int maxReconcilePassesPerBurst = 2;
 
   final AppStateStore _store;
   final KeyValueStorageBackend _legacyBackend;
@@ -83,6 +84,10 @@ class AppStateCoordinator {
   int _writeFailureCount = 0;
   int _nextOperationSeq = 0;
   int _lastCommittedSeq = 0;
+
+  Future<void>? _inFlightReconciliation;
+  bool _reconcileSnapshotStarted = false;
+  bool _reconcileAgainRequested = false;
 
   bool _nativeJournalDegraded = false;
   Object? _lastJournalError;
@@ -228,6 +233,194 @@ class AppStateCoordinator {
       hydrateSync(settings: settings);
     }
     return _hydrationFuture!;
+  }
+
+  /// Reconciles pending native journal events when the app returns to the
+  /// foreground, without blocking ordinary local task or timer interactions.
+  ///
+  /// Single-flight ownership is established synchronously before any `await`,
+  /// including startup-barrier waiting, so overlapping lifecycle callbacks share
+  /// the same [Future]. Callbacks arriving during an active snapshot pass
+  /// schedule at most one trailing rerun ([maxReconcilePassesPerBurst] total).
+  Future<void> reconcileNativeEvents({
+    required Settings Function() getSettings,
+  }) {
+    if (_disposed ||
+        !_hydrated ||
+        _recoveryPersistFailed ||
+        _nativeEventJournalClient == null) {
+      return Future<void>.value();
+    }
+
+    final active = _inFlightReconciliation;
+    if (active != null) {
+      if (_reconcileSnapshotStarted) {
+        _reconcileAgainRequested = true;
+      }
+      return active;
+    }
+
+    final completer = Completer<void>();
+    final future = completer.future;
+    _inFlightReconciliation = future;
+    unawaited(
+      _runReconcileLoop(
+        getSettings: getSettings,
+        completer: completer,
+      ),
+    );
+    return future;
+  }
+
+  Future<void> _runReconcileLoop({
+    required Settings Function() getSettings,
+    required Completer<void> completer,
+  }) async {
+    try {
+      final barrier = _startupBarrier;
+      if (barrier != null && !barrier.isCompleted) {
+        try {
+          await barrier.future;
+        } catch (_) {
+          // Startup persistence failure is already recorded on the coordinator.
+          return;
+        }
+      }
+
+      if (_disposed || _recoveryPersistFailed) {
+        return;
+      }
+
+      for (var pass = 0; pass < maxReconcilePassesPerBurst; pass++) {
+        _reconcileAgainRequested = false;
+        _reconcileSnapshotStarted = true;
+        await _runSingleReconcilePass(settings: getSettings());
+        if (_disposed || _recoveryPersistFailed || !_reconcileAgainRequested) {
+          break;
+        }
+      }
+    } finally {
+      _reconcileSnapshotStarted = false;
+      _reconcileAgainRequested = false;
+      _inFlightReconciliation = null;
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+  }
+
+  Future<void> _runSingleReconcilePass({required Settings settings}) async {
+    final client = _nativeEventJournalClient;
+    if (client == null || _disposed || _recoveryPersistFailed) {
+      return;
+    }
+
+    final snapshot = await _fetchConsistentJournalSnapshot(client);
+    if (snapshot == null || _disposed || _recoveryPersistFailed) {
+      return;
+    }
+
+    // Zero-write fast path when no events are pending in the journal.
+    if (snapshot.batch.events.isEmpty &&
+        snapshot.batch.lastAssignedEventSeq ==
+            snapshot.batch.lastAckedEventSeq) {
+      return;
+    }
+
+    final opSeq = ++_nextOperationSeq;
+    bool didSkip = false;
+    NativeEventReplayResult? replayResult;
+    final PersistedAppState committedState;
+
+    try {
+      committedState = await _store.update(
+        (current) {
+          if (_disposed) {
+            didSkip = true;
+            return null;
+          }
+          if (_recoveryPersistFailed) {
+            throw StateError(
+              'Cannot reconcile native events: initial recovery persistence failed ($_hydrationError)',
+            );
+          }
+          final replay = NativeEventReplayer.replayBatch(
+            baseState: current,
+            batch: snapshot.batch,
+            settings: settings,
+            nativeAcceptedPlanGeneration: snapshot.acceptedPlanGeneration,
+            reconcilePlanGenerationFloor: false,
+            requireFinalPausedIfRunning: false,
+          );
+          replayResult = replay;
+          if (!replay.changed) {
+            didSkip = true;
+            return null;
+          }
+          return replay.state;
+        },
+        fallbackIfMissing: _fallbackForUpdate,
+      );
+    } catch (error, stackTrace) {
+      if (!_disposed) {
+        _recordWriteFailure(error, stackTrace);
+      }
+      // Never acknowledge events when storage read/validation/persistence fails,
+      // and never emit a rollback that would clobber live optimistic UI state.
+      return;
+    }
+
+    if (_disposed) {
+      return;
+    }
+
+    if (opSeq >= _lastCommittedSeq) {
+      _lastCommittedSeq = opSeq;
+    }
+
+    final resolvedReplay = replayResult;
+    if (resolvedReplay != null) {
+      _lastReplayResult = resolvedReplay;
+      _lastDiagnosticEvents = resolvedReplay.diagnosticEvents;
+    }
+
+    if (didSkip) {
+      if (_initialEmptyState == null || committedState.revision > 0) {
+        _lastCommittedState = committedState;
+      }
+    } else {
+      _initialEmptyState = null;
+      _lastCommittedState = committedState;
+      if (opSeq == _nextOperationSeq) {
+        _lastCheckpointMs = committedState.checkpointMs;
+        _notifyStateListeners(committedState, isRollback: false);
+      }
+    }
+
+    if (_disposed || _nativeJournalDegraded) {
+      return;
+    }
+
+    final ackSeq = math.min(
+      committedState.ackableEventSeq,
+      snapshot.batch.lastAssignedEventSeq,
+    );
+    if (ackSeq > snapshot.batch.lastAckedEventSeq) {
+      try {
+        await _callWithTimeout(
+          () => client.acknowledgeEvents(throughEventSeq: ackSeq),
+          'acknowledgeEvents',
+        );
+        if (!_disposed) {
+          _lastAckError = null;
+        }
+      } catch (error) {
+        // Keep committed v3 state; persisted watermarks keep retry idempotent.
+        if (!_disposed) {
+          _lastAckError = error;
+        }
+      }
+    }
   }
 
   Future<AppStateRecoveryResolution> _runSerializedStartupRecoveryAndReplay({
@@ -660,7 +853,7 @@ class AppStateCoordinator {
           }
           return next;
         },
-        fallbackIfUnavailable: _fallbackForUpdate,
+        fallbackIfMissing: _fallbackForUpdate,
       );
 
       if (opSeq >= _lastCommittedSeq) {

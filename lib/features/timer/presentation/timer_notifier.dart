@@ -20,7 +20,8 @@ final timerProvider =
 class TimerNotifier extends Notifier<TimerState> {
   late TimerEngine _engine;
   int? _pendingTransitionCutoffMs;
-  TasksTransform? _pendingTasksTransform;
+  AggregateTasksTransform? _pendingTasksTransform;
+  bool _isPauseTransition = false;
 
   @override
   TimerState build() {
@@ -94,18 +95,20 @@ class TimerNotifier extends Notifier<TimerState> {
       return;
     }
 
+    final wasRunning = prev.running;
     state = nextTimer;
 
-    if (isRollback && prev.running != nextTimer.running) {
-      final notifications = ref.read(notificationServiceProvider);
-      if (!nextTimer.running) {
-        notifications.cancelScheduled();
-      } else if (nextTimer.endTimestampMs != null) {
-        notifications.scheduleSessionEnd(
-          endTimestampMs: nextTimer.endTimestampMs!,
-          completedMode: nextTimer.mode,
-        );
-      }
+    if (wasRunning && !nextTimer.running) {
+      _engine.stopTicker();
+      ref.read(notificationServiceProvider).cancelScheduled();
+    } else if (isRollback &&
+        !wasRunning &&
+        nextTimer.running &&
+        nextTimer.endTimestampMs != null) {
+      ref.read(notificationServiceProvider).scheduleSessionEnd(
+            endTimestampMs: nextTimer.endTimestampMs!,
+            completedMode: nextTimer.mode,
+          );
     }
   }
 
@@ -117,7 +120,12 @@ class TimerNotifier extends Notifier<TimerState> {
 
   void pause() {
     ref.read(tasksProvider.notifier);
-    _engine.pause();
+    _isPauseTransition = true;
+    try {
+      _engine.pause();
+    } finally {
+      _isPauseTransition = false;
+    }
   }
 
   void toggle() {
@@ -158,32 +166,57 @@ class TimerNotifier extends Notifier<TimerState> {
   void pauseForTaskInterruption({
     int? cutoffMs,
     TasksTransform? tasksTransform,
+    AggregateTasksTransform? aggregateTasksTransform,
   }) {
     if (state.running && state.mode == TimerMode.pomodoro) {
       if (cutoffMs != null) {
         _pendingTransitionCutoffMs = cutoffMs;
       }
-      if (tasksTransform != null) {
+      final incoming = aggregateTasksTransform ??
+          (tasksTransform != null
+              ? (PersistedAppState current) => (
+                    tasks: tasksTransform(current.tasks),
+                    activeInterval: current.activeInterval,
+                  )
+              : null);
+      if (incoming != null) {
         final previous = _pendingTasksTransform;
         _pendingTasksTransform = previous == null
-            ? tasksTransform
-            : (tasks) => tasksTransform(previous(tasks));
+            ? incoming
+            : (current) {
+                final first = previous(current);
+                return incoming(
+                  current.copyWith(
+                    tasks: first.tasks,
+                    activeInterval: () => first.activeInterval,
+                  ),
+                );
+              };
       }
-      _engine.pause();
+      _isPauseTransition = true;
+      try {
+        _engine.pause();
+      } finally {
+        _isPauseTransition = false;
+      }
     }
   }
 
   /// Commits a consistent running or paused aggregate boundary transaction
   /// through [appStateCoordinatorProvider].
   ///
-  /// When [tasksTransform] is provided, it executes against the latest
-  /// persisted task list inside [AppStateStore]'s lock so unrelated concurrent
-  /// task edits are never overwritten.
+  /// When [aggregateTasksTransform] is provided, it executes against the latest
+  /// durable [PersistedAppState] inside [AppStateStore]'s lock so task flush
+  /// specifications never overwrite focus time committed by an earlier
+  /// serialized operation (such as foreground replay).
   void commitBoundary({
     required int checkpointMs,
     TimerState? timerStateOverride,
     TasksTransform? tasksTransform,
+    AggregateTasksTransform? aggregateTasksTransform,
     bool preserveActiveInterval = false,
+    bool preservePausedTimer = false,
+    bool skipIfAlreadyPaused = false,
     String? activeIntervalTaskId,
     int? activeIntervalStartMs,
   }) {
@@ -203,41 +236,71 @@ class TimerNotifier extends Notifier<TimerState> {
     }
 
     final prevScheduledCheckpointMs = coordinator.lastCheckpointMs;
-    coordinator.noteScheduledCheckpointMs(effectiveCheckpointMs);
+    if (!skipIfAlreadyPaused || timerRecord.isRunning) {
+      coordinator.noteScheduledCheckpointMs(effectiveCheckpointMs);
+    }
 
     final future = coordinator.commitBoundary(
       transform: (current) {
-        final nextTasks =
-            tasksTransform != null ? tasksTransform(current.tasks) : current.tasks;
+        if (skipIfAlreadyPaused && !current.timer.isRunning) {
+          return null;
+        }
+
+        final effectivePreservePaused =
+            preservePausedTimer && !current.timer.isRunning;
+        final effectiveTimer =
+            effectivePreservePaused ? current.timer : timerRecord;
+        final effectiveCpMs = effectivePreservePaused
+            ? current.checkpointMs
+            : effectiveCheckpointMs;
+
+        final List<Task> nextTasks;
+        final ActiveIntervalRecord? intervalSeed;
+        if (aggregateTasksTransform != null) {
+          final transformed = aggregateTasksTransform(current);
+          nextTasks = transformed.tasks;
+          intervalSeed = transformed.activeInterval;
+        } else {
+          nextTasks = tasksTransform != null
+              ? tasksTransform(current.tasks)
+              : current.tasks;
+          intervalSeed = preserveActiveInterval
+              ? current.activeInterval
+              : (activeIntervalTaskId != null && activeIntervalStartMs != null
+                  ? ActiveIntervalRecord(
+                      taskId: activeIntervalTaskId,
+                      anchorMs: activeIntervalStartMs,
+                    )
+                  : null);
+        }
 
         final ActiveIntervalRecord? nextInterval;
-        if (!timerRecord.isRunning || timerRecord.mode != TimerMode.pomodoro) {
+        if (!effectiveTimer.isRunning ||
+            effectiveTimer.mode != TimerMode.pomodoro) {
           nextInterval = null;
-        } else if (preserveActiveInterval) {
-          nextInterval = AppStateCoordinator.buildValidatedInterval(
-            timer: timerRecord,
-            checkpointMs: effectiveCheckpointMs,
-            tasks: nextTasks,
-            taskId: current.activeInterval?.taskId,
-            anchorMs: current.activeInterval?.anchorMs,
-          );
         } else {
           nextInterval = AppStateCoordinator.buildValidatedInterval(
-            timer: timerRecord,
-            checkpointMs: effectiveCheckpointMs,
+            timer: effectiveTimer,
+            checkpointMs: effectiveCpMs,
             tasks: nextTasks,
-            taskId: activeIntervalTaskId,
-            anchorMs: activeIntervalStartMs,
+            taskId: intervalSeed?.taskId,
+            anchorMs: intervalSeed?.anchorMs,
           );
+        }
+
+        if (effectivePreservePaused &&
+            current.tasks == nextTasks &&
+            current.activeInterval == nextInterval) {
+          return null;
         }
 
         return current.copyWith(
           schemaVersion: PersistedAppState.currentSchemaVersion,
           revision: current.revision,
-          checkpointMs: () => effectiveCheckpointMs,
+          checkpointMs: () => effectiveCpMs,
           tasks: nextTasks,
           activeInterval: () => nextInterval,
-          timer: timerRecord,
+          timer: effectiveTimer,
         );
       },
     );
@@ -303,13 +366,15 @@ class TimerNotifier extends Notifier<TimerState> {
       final cutoffMs =
           _pendingTransitionCutoffMs ?? ref.read(clockProvider).nowMs();
       final pendingTransform = _pendingTasksTransform;
+      final isPause = _isPauseTransition;
       _pendingTransitionCutoffMs = null;
       _pendingTasksTransform = null;
 
       commitBoundary(
         checkpointMs: cutoffMs,
         timerStateOverride: nextState,
-        tasksTransform: pendingTransform,
+        aggregateTasksTransform: pendingTransform,
+        preservePausedTimer: isPause,
         activeIntervalTaskId: null,
         activeIntervalStartMs: null,
       );
@@ -359,8 +424,22 @@ class TimerNotifier extends Notifier<TimerState> {
       if (flushResult != null) {
         final previous = _pendingTasksTransform;
         _pendingTasksTransform = previous == null
-            ? flushResult.tasksTransform
-            : (tasks) => flushResult.tasksTransform(previous(tasks));
+            ? (current) {
+                final flushed = flushResult.applyTo(current);
+                return (
+                  tasks: flushed.tasks,
+                  activeInterval: flushed.nextInterval,
+                );
+              }
+            : (current) {
+                final flushed = flushResult.applyTo(current);
+                return previous(
+                  current.copyWith(
+                    tasks: flushed.tasks,
+                    activeInterval: () => flushed.nextInterval,
+                  ),
+                );
+              };
       }
       return;
     }
@@ -375,10 +454,17 @@ class TimerNotifier extends Notifier<TimerState> {
     if (flushResult != null || coordinator.lastCheckpointMs != cutoffMs) {
       commitBoundary(
         checkpointMs: cutoffMs,
-        tasksTransform: flushResult?.tasksTransform,
+        aggregateTasksTransform: flushResult == null
+            ? null
+            : (current) {
+                final flushed = flushResult.applyTo(current);
+                return (
+                  tasks: flushed.tasks,
+                  activeInterval: flushed.nextInterval,
+                );
+              },
         preserveActiveInterval: flushResult == null,
-        activeIntervalTaskId: flushResult?.nextActiveTaskId,
-        activeIntervalStartMs: flushResult?.nextActiveStartMs,
+        skipIfAlreadyPaused: true,
       );
     }
   }
@@ -421,3 +507,11 @@ class TimerNotifier extends Notifier<TimerState> {
 /// Pure function transforming the latest persisted task list inside
 /// [AppStateStore]'s lock.
 typedef TasksTransform = List<Task> Function(List<Task> currentTasks);
+
+/// Pure function transforming the latest durable [PersistedAppState] inside
+/// [AppStateStore]'s lock while retaining visibility into `activeInterval`,
+/// `timer`, and `checkpointMs`.
+typedef AggregateTasksTransform = ({
+  List<Task> tasks,
+  ActiveIntervalRecord? activeInterval,
+}) Function(PersistedAppState current);

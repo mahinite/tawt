@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import 'features/focus/focus_screen.dart';
 import 'features/settings/presentation/settings_notifier.dart';
 import 'features/tasks/presentation/tasks_notifier.dart';
 import 'features/timer/presentation/timer_notifier.dart';
+import 'shared/providers/app_providers.dart';
 
 class TawtApp extends ConsumerStatefulWidget {
   const TawtApp({super.key});
@@ -27,9 +30,19 @@ class _TawtAppState extends ConsumerState<TawtApp> {
     _lifecycleListener = AppLifecycleListener(
       onResume: () {
         ref.read(timerProvider.notifier).reconcileWithClock();
+        unawaited(
+          ref.read(appStateCoordinatorProvider).reconcileNativeEvents(
+                getSettings: () => ref.read(settingsProvider),
+              ),
+        );
       },
       onShow: () {
         ref.read(timerProvider.notifier).reconcileWithClock();
+        unawaited(
+          ref.read(appStateCoordinatorProvider).reconcileNativeEvents(
+                getSettings: () => ref.read(settingsProvider),
+              ),
+        );
       },
     );
   }

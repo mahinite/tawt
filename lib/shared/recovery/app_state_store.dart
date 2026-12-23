@@ -89,7 +89,7 @@ abstract interface class AppStateStore {
   /// the underlying write returns `false` / throws.
   Future<PersistedAppState> update(
     PersistedAppState? Function(PersistedAppState current) transform, {
-    PersistedAppState Function()? fallbackIfUnavailable,
+    PersistedAppState Function()? fallbackIfMissing,
   });
 
   /// Writes an initial, migrated, or recovered aggregate inside the same
@@ -168,15 +168,15 @@ class SharedPrefsAppStateStore implements AppStateStore {
   @override
   Future<PersistedAppState> update(
     PersistedAppState? Function(PersistedAppState current) transform, {
-    PersistedAppState Function()? fallbackIfUnavailable,
+    PersistedAppState Function()? fallbackIfMissing,
   }) {
     return _enqueue(() async {
       final loaded = load();
       final PersistedAppState current;
       if (loaded.isFound) {
         current = loaded.state!;
-      } else if (fallbackIfUnavailable != null) {
-        current = fallbackIfUnavailable();
+      } else if (loaded.isMissing && fallbackIfMissing != null) {
+        current = fallbackIfMissing();
       } else {
         throw StateError(
           'Cannot update PersistedAppState: storage key "$storageKey" is ${loaded.status.name}',
