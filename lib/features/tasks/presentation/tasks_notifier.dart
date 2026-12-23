@@ -364,12 +364,12 @@ class TasksNotifier extends Notifier<TasksState> {
               taskId: newTask.id,
               anchorMs: cpMs,
             );
-            return PersistedAppState(
+            return current.copyWith(
               schemaVersion: PersistedAppState.currentSchemaVersion,
               revision: current.revision,
-              checkpointMs: cpMs,
+              checkpointMs: () => cpMs,
               tasks: nextTasks,
-              activeInterval: interval,
+              activeInterval: () => interval,
               timer: timerRecord.isRunning &&
                       timerRecord.sessionStartMs == current.timer.sessionStartMs
                   ? current.timer

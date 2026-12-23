@@ -231,12 +231,12 @@ class TimerNotifier extends Notifier<TimerState> {
           );
         }
 
-        return PersistedAppState(
+        return current.copyWith(
           schemaVersion: PersistedAppState.currentSchemaVersion,
           revision: current.revision,
-          checkpointMs: effectiveCheckpointMs,
+          checkpointMs: () => effectiveCheckpointMs,
           tasks: nextTasks,
-          activeInterval: nextInterval,
+          activeInterval: () => nextInterval,
           timer: timerRecord,
         );
       },

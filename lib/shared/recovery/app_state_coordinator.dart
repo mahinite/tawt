@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import '../../features/settings/domain/settings.dart';
 import '../../features/tasks/domain/task.dart';
 import '../../features/timer/domain/timer_mode.dart';
 import '../../features/timer/domain/timer_state.dart';
+import '../background/native_event_journal_client.dart';
+import '../background/native_event_record.dart';
 import 'app_state_recovery.dart';
 import 'app_state_store.dart';
+import 'native_event_replayer.dart';
 import 'persisted_app_state.dart';
 
 /// Optional callback invoked when a background persistence write fails.
@@ -40,21 +44,37 @@ class AppStateCoordinator {
   AppStateCoordinator({
     required AppStateStore store,
     required KeyValueStorageBackend legacyBackend,
+    NativeEventJournalClient? nativeEventJournalClient,
+    this.journalCallTimeout = defaultJournalCallTimeout,
+    this.maxConsistencyAttempts = defaultMaxConsistencyAttempts,
     this.onPersistError,
     // ignore: prefer_initializing_formals
   })  : _store = store,
         // ignore: prefer_initializing_formals
-        _legacyBackend = legacyBackend;
+        _legacyBackend = legacyBackend,
+        // ignore: prefer_initializing_formals
+        _nativeEventJournalClient = nativeEventJournalClient;
+
+  static const Duration defaultJournalCallTimeout = Duration(seconds: 2);
+  static const int defaultMaxConsistencyAttempts = 3;
 
   final AppStateStore _store;
   final KeyValueStorageBackend _legacyBackend;
+  final NativeEventJournalClient? _nativeEventJournalClient;
+  final Duration journalCallTimeout;
+  final int maxConsistencyAttempts;
   final AppStatePersistErrorCallback? onPersistError;
   final List<AppStateSyncListener> _stateListeners = <AppStateSyncListener>[];
+  final List<void Function()> _activeJournalCallCancellers =
+      <void Function()>[];
 
+  bool _disposed = false;
   bool _hydrated = false;
   AppStateRecoveryResolution? _recoveryResolution;
   PersistedAppState? _initialEmptyState;
   PersistedAppState? _lastCommittedState;
+  PersistedAppState? _prePauseRunningContext;
+  Completer<void>? _startupBarrier;
   int? _lastCheckpointMs;
   Future<AppStateRecoveryResolution>? _hydrationFuture;
   bool _recoveryPersistFailed = false;
@@ -64,6 +84,12 @@ class AppStateCoordinator {
   int _nextOperationSeq = 0;
   int _lastCommittedSeq = 0;
 
+  bool _nativeJournalDegraded = false;
+  Object? _lastJournalError;
+  Object? _lastAckError;
+  NativeEventReplayResult? _lastReplayResult;
+  List<NativeEventRecord> _lastDiagnosticEvents = const <NativeEventRecord>[];
+
   bool get isHydrated => _hydrated;
 
   AppStateRecoveryResolution? get recoveryResolution => _recoveryResolution;
@@ -72,6 +98,11 @@ class AppStateCoordinator {
   /// has been loaded/committed yet (for example, fresh install before the
   /// first mutation).
   PersistedAppState? get lastCommittedState => _lastCommittedState;
+
+  /// Original validated running aggregate captured synchronously during
+  /// [hydrateSync] while startup replay is still in flight; cleared once the
+  /// startup barrier releases.
+  PersistedAppState? get prePauseRunningContext => _prePauseRunningContext;
 
   /// Last committed (or queued for the current running session) checkpoint
   /// timestamp used to avoid redundant duplicate checkpoint writes at the same
@@ -85,6 +116,21 @@ class AppStateCoordinator {
   Object? get lastWriteError => _lastWriteError;
 
   int get writeFailureCount => _writeFailureCount;
+
+  /// `true` when the native journal could not be read consistently during
+  /// startup replay (unavailable channel, corrupt/IO error, timeout, or
+  /// repeated snapshot mismatch). Local app mutations remain enabled.
+  bool get nativeJournalDegraded => _nativeJournalDegraded;
+
+  Object? get lastJournalError => _lastJournalError;
+
+  Object? get lastAckError => _lastAckError;
+
+  NativeEventReplayResult? get lastReplayResult => _lastReplayResult;
+
+  /// Diagnostic-only `transitionExecuted` records observed during startup
+  /// replay. Never mutates timer, task, or plan-generation state.
+  List<NativeEventRecord> get lastDiagnosticEvents => _lastDiagnosticEvents;
 
   /// Updates the tracked checkpoint timestamp after a running boundary commit
   /// is scheduled so repeated ticks/resumes at the same timestamp stay
@@ -106,19 +152,39 @@ class AppStateCoordinator {
     _stateListeners.remove(listener);
   }
 
+  /// Cancels any in-flight native-journal timeout timers and prevents pending
+  /// startup replay callbacks from issuing further work after teardown.
+  ///
+  /// Idempotent: calling this multiple times is a safe no-op.
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    final cancellers = List<void Function()>.of(_activeJournalCallCancellers);
+    _activeJournalCallCancellers.clear();
+    for (final cancel in cancellers) {
+      cancel();
+    }
+  }
+
   /// Resolves cold-start hydration synchronously for Riverpod `Notifier.build`
-  /// and immediately enqueues serialized recovery persistence FIRST on
-  /// [AppStateStore]'s FIFO lock.
+  /// and starts serialized recovery + optional native-journal replay behind
+  /// the coordinator startup barrier.
+  ///
+  /// When a valid running v3 aggregate is present on disk, this returns a
+  /// conservatively paused projection synchronously so the UI never exposes an
+  /// unverified running timer, while deferring any overwrite of the disk
+  /// snapshot until async replay resolves (or degrades conservatively).
   ///
   /// Idempotent: subsequent calls return the cached resolution without running
-  /// recovery or persisting again.
+  /// recovery or replay again.
   AppStateRecoveryResolution hydrateSync({required Settings settings}) {
     if (_hydrated && _recoveryResolution != null) {
       return _recoveryResolution!;
     }
 
+    final aggregateLoad = _store.load();
     final initialResolution = AppStateRecoveryResolver.resolve(
-      aggregateLoad: _store.load(),
+      aggregateLoad: aggregateLoad,
       legacyData: LegacyPersistedData.fromBackend(_legacyBackend),
       settings: settings,
     );
@@ -126,6 +192,10 @@ class AppStateCoordinator {
     _hydrated = true;
     _recoveryResolution = initialResolution;
     _lastCheckpointMs = null;
+    _prePauseRunningContext =
+        aggregateLoad.isFound && aggregateLoad.state!.timer.isRunning
+            ? aggregateLoad.state
+            : null;
 
     if (initialResolution.outcome == RecoveryOutcome.initializedEmpty) {
       _initialEmptyState = initialResolution.state;
@@ -133,11 +203,13 @@ class AppStateCoordinator {
       _initialEmptyState = null;
     }
 
-    // Enqueue serialized load + resolve + optional persist strictly BEFORE any
-    // caller can enqueue a mutation on the same store lock.
-    final future = _runSerializedHydration(
+    final barrier = Completer<void>();
+    _startupBarrier = barrier;
+
+    final future = _runSerializedStartupRecoveryAndReplay(
       settings: settings,
       fallbackResolution: initialResolution,
+      barrier: barrier,
     );
     _hydrationFuture = future;
     unawaited(future.then((_) {}, onError: (Object _, StackTrace _) {}));
@@ -145,10 +217,12 @@ class AppStateCoordinator {
     return initialResolution;
   }
 
-  /// Ensures cold-start hydration and any required recovery persistence have
-  /// completed before returning the resolved aggregate.
+  /// Ensures cold-start hydration, native-journal replay (when configured), and
+  /// any required recovery persistence have completed before returning the
+  /// resolved aggregate.
   ///
-  /// Throws if initial recovery persistence fails.
+  /// Throws if initial recovery persistence fails. Native journal failures
+  /// degrade conservatively without disabling local app mutations.
   Future<AppStateRecoveryResolution> hydrate({required Settings settings}) {
     if (!_hydrated) {
       hydrateSync(settings: settings);
@@ -156,19 +230,83 @@ class AppStateCoordinator {
     return _hydrationFuture!;
   }
 
-  Future<AppStateRecoveryResolution> _runSerializedHydration({
+  Future<AppStateRecoveryResolution> _runSerializedStartupRecoveryAndReplay({
     required Settings settings,
     required AppStateRecoveryResolution fallbackResolution,
+    required Completer<void> barrier,
   }) async {
     AppStateRecoveryResolution? resolvedInsideLock;
     bool loadedExisting = false;
+    _ConsistentJournalSnapshot? journalSnapshot;
+    NativeEventReplayResult? replayResult;
 
     try {
+      final client = _nativeEventJournalClient;
+      if (client != null) {
+        journalSnapshot = await _fetchConsistentJournalSnapshot(client);
+      }
+
+      if (_disposed) {
+        return fallbackResolution;
+      }
+
+      final snapshot = journalSnapshot;
       final persisted = await _store.recover((loaded) {
         loadedExisting = loaded.isFound;
+        final legacyData = LegacyPersistedData.fromBackend(_legacyBackend);
+
+        if (snapshot != null) {
+          final isFreshMigratedOrCorrupt = !loaded.isFound;
+          final PersistedAppState replayBase;
+          final bool baseNeedsPersist;
+          final RecoveryOutcome baseOutcome;
+          final String? baseDiagnostics;
+
+          if (loaded.isFound) {
+            final diskState = loaded.state!;
+            replayBase = diskState;
+            baseNeedsPersist = false;
+            baseOutcome = diskState.timer.isRunning
+                ? RecoveryOutcome.recoveredFromRunningAggregate
+                : RecoveryOutcome.cleanPaused;
+            baseDiagnostics = null;
+          } else {
+            final baseResolution = AppStateRecoveryResolver.resolve(
+              aggregateLoad: loaded,
+              legacyData: legacyData,
+              settings: settings,
+            );
+            replayBase = baseResolution.state;
+            baseNeedsPersist = baseResolution.needsPersist;
+            baseOutcome = baseResolution.outcome;
+            baseDiagnostics = baseResolution.diagnostics;
+          }
+
+          final replay = NativeEventReplayer.replayBatch(
+            baseState: replayBase,
+            batch: snapshot.batch,
+            settings: settings,
+            nativeAcceptedPlanGeneration: snapshot.acceptedPlanGeneration,
+            reconcilePlanGenerationFloor: isFreshMigratedOrCorrupt,
+            requireFinalPausedIfRunning: true,
+          );
+          replayResult = replay;
+
+          final needsPersist = baseNeedsPersist || replay.changed;
+          resolvedInsideLock = AppStateRecoveryResolution(
+            outcome: baseOutcome,
+            state: replay.state,
+            effectiveCutoffMs: replay.effectiveCutoffMs,
+            newlyExpiredTaskIds: replay.newlyExpiredTaskIds,
+            needsPersist: needsPersist,
+            diagnostics: baseDiagnostics,
+          );
+          return needsPersist ? replay.state : null;
+        }
+
         final resolution = AppStateRecoveryResolver.resolve(
           aggregateLoad: loaded,
-          legacyData: LegacyPersistedData.fromBackend(_legacyBackend),
+          legacyData: legacyData,
           settings: settings,
         );
         resolvedInsideLock = resolution;
@@ -178,32 +316,270 @@ class AppStateCoordinator {
       final finalResolution = resolvedInsideLock ?? fallbackResolution;
       _recoveryPersistFailed = false;
       _hydrationError = null;
+      final resolvedReplay = replayResult;
+      _lastReplayResult = resolvedReplay;
+      _lastDiagnosticEvents = resolvedReplay != null
+          ? resolvedReplay.diagnosticEvents
+          : const <NativeEventRecord>[];
 
+      final AppStateRecoveryResolution committedResolution;
+      final PersistedAppState? committedState;
       if (persisted != null) {
-        final updated = finalResolution.copyWith(
+        committedResolution = finalResolution.copyWith(
           state: persisted,
           needsPersist: false,
         );
-        _recoveryResolution = updated;
+        _recoveryResolution = committedResolution;
         _initialEmptyState = null;
         _lastCommittedState = persisted;
-        return updated;
+        committedState = persisted;
+      } else {
+        committedResolution = finalResolution;
+        _recoveryResolution = finalResolution;
+        if (loadedExisting) {
+          _initialEmptyState = null;
+          _lastCommittedState = finalResolution.state;
+          committedState = finalResolution.state;
+        } else if (finalResolution.outcome == RecoveryOutcome.initializedEmpty) {
+          _initialEmptyState = finalResolution.state;
+          committedState = null;
+        } else {
+          committedState = finalResolution.state;
+        }
       }
 
-      _recoveryResolution = finalResolution;
-      if (loadedExisting) {
-        _initialEmptyState = null;
-        _lastCommittedState = finalResolution.state;
-      } else if (finalResolution.outcome == RecoveryOutcome.initializedEmpty) {
-        _initialEmptyState = finalResolution.state;
+      if (_disposed) {
+        return committedResolution;
       }
-      return finalResolution;
+
+      // Acknowledge strictly AFTER durable v3 persistence succeeds, outside
+      // store._opChain, and never when native journal access degraded.
+      if (client != null &&
+          journalSnapshot != null &&
+          !_nativeJournalDegraded &&
+          committedState != null) {
+        final ackSeq = math.min(
+          committedState.ackableEventSeq,
+          journalSnapshot.batch.lastAssignedEventSeq,
+        );
+        if (ackSeq > journalSnapshot.batch.lastAckedEventSeq) {
+          try {
+            await _callWithTimeout(
+              () => client.acknowledgeEvents(throughEventSeq: ackSeq),
+              'acknowledgeEvents',
+            );
+            if (!_disposed) {
+              _lastAckError = null;
+            }
+          } catch (error) {
+            // Do not roll back the already-committed v3 aggregate; persisted
+            // watermarks keep retry on the next startup idempotent.
+            if (!_disposed) {
+              _lastAckError = error;
+            }
+          }
+        }
+      }
+
+      if (!_disposed && persisted != null && _nextOperationSeq == 0) {
+        _lastCheckpointMs = persisted.checkpointMs;
+        _notifyStateListeners(persisted, isRollback: false);
+      }
+      return committedResolution;
     } catch (error, stackTrace) {
       _recoveryPersistFailed = true;
       _hydrationError = error;
       _recordWriteFailure(error, stackTrace);
       rethrow;
+    } finally {
+      _prePauseRunningContext = null;
+      if (!barrier.isCompleted) {
+        barrier.complete();
+      }
     }
+  }
+
+  /// Brackets `getPendingEvents()` between two `getJournalStatus()` calls so
+  /// `acceptedPlanGeneration` is proven to belong to the exact same logical
+  /// journal snapshot as the returned batch. Retries on concurrent native
+  /// mutations and degrades cleanly on timeout, error, or repeated mismatch.
+  Future<_ConsistentJournalSnapshot?> _fetchConsistentJournalSnapshot(
+    NativeEventJournalClient client,
+  ) async {
+    final attempts = maxConsistencyAttempts < 1 ? 1 : maxConsistencyAttempts;
+    Object? lastMismatchError;
+
+    try {
+      for (var attempt = 0; attempt < attempts; attempt++) {
+        if (_disposed) {
+          return null;
+        }
+
+        final statusBefore = await _callWithTimeout(
+          client.getJournalStatus,
+          'getJournalStatus',
+        );
+        if (_disposed) {
+          return null;
+        }
+        if (!statusBefore.health.isReadable) {
+          _markJournalDegraded(
+            statusBefore.errorMessage ??
+                'Native journal is not readable (${statusBefore.health.id})',
+          );
+          return null;
+        }
+
+        final batch = await _callWithTimeout(
+          client.getPendingEvents,
+          'getPendingEvents',
+        );
+        if (_disposed) {
+          return null;
+        }
+        if (!batch.health.isReadable) {
+          _markJournalDegraded(
+            'Native pending-events batch is not readable (${batch.health.id})',
+          );
+          return null;
+        }
+
+        final statusAfter = await _callWithTimeout(
+          client.getJournalStatus,
+          'getJournalStatus',
+        );
+        if (_disposed) {
+          return null;
+        }
+        if (!statusAfter.health.isReadable) {
+          _markJournalDegraded(
+            statusAfter.errorMessage ??
+                'Native journal became unreadable (${statusAfter.health.id})',
+          );
+          return null;
+        }
+
+        final isConsistent = statusBefore.health == batch.health &&
+            batch.health == statusAfter.health &&
+            statusBefore.lastAssignedEventSeq == batch.lastAssignedEventSeq &&
+            batch.lastAssignedEventSeq == statusAfter.lastAssignedEventSeq &&
+            statusBefore.lastAckedEventSeq == batch.lastAckedEventSeq &&
+            batch.lastAckedEventSeq == statusAfter.lastAckedEventSeq &&
+            statusBefore.acceptedPlanGeneration ==
+                statusAfter.acceptedPlanGeneration &&
+            statusAfter.acceptedPlanGeneration != null;
+
+        if (isConsistent) {
+          _nativeJournalDegraded = false;
+          _lastJournalError = null;
+          return _ConsistentJournalSnapshot(
+            batch: batch,
+            acceptedPlanGeneration: statusAfter.acceptedPlanGeneration!,
+          );
+        }
+
+        lastMismatchError = StateError(
+          'Native journal snapshot changed during startup read '
+          '(attempt ${attempt + 1}/$attempts)',
+        );
+      }
+
+      if (_disposed) {
+        return null;
+      }
+
+      _markJournalDegraded(
+        lastMismatchError ??
+            StateError(
+              'Native journal snapshot changed repeatedly during startup read',
+            ),
+      );
+      return null;
+    } catch (error) {
+      if (!_disposed) {
+        _markJournalDegraded(error);
+      }
+      return null;
+    }
+  }
+
+  Future<T> _callWithTimeout<T>(
+    Future<T> Function() action,
+    String operationName,
+  ) {
+    if (_disposed) {
+      return Future<T>.error(
+        StateError('AppStateCoordinator disposed before $operationName'),
+      );
+    }
+
+    final completer = Completer<T>();
+    Timer? timer;
+    late final void Function() cancel;
+
+    void cleanup() {
+      timer?.cancel();
+      timer = null;
+      _activeJournalCallCancellers.remove(cancel);
+    }
+
+    cancel = () {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('AppStateCoordinator disposed during $operationName'),
+        );
+      }
+    };
+
+    _activeJournalCallCancellers.add(cancel);
+    timer = Timer(journalCallTimeout, () {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(
+          TimeoutException(
+            'Native journal $operationName timed out after '
+            '${journalCallTimeout.inMilliseconds}ms',
+            journalCallTimeout,
+          ),
+        );
+      }
+    });
+
+    final Future<T> future;
+    try {
+      future = action();
+    } catch (error, stackTrace) {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+      return completer.future;
+    }
+
+    // Attach handlers directly so late completions or errors after timeout or
+    // dispose are swallowed cleanly and never escape as unhandled zone errors.
+    future.then(
+      (value) {
+        cleanup();
+        if (!completer.isCompleted) {
+          completer.complete(value);
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        cleanup();
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      },
+    );
+
+    return completer.future;
+  }
+
+  void _markJournalDegraded(Object error) {
+    _nativeJournalDegraded = true;
+    _lastJournalError = error;
   }
 
   /// Commits a mutually consistent boundary transition (tasks, activeInterval,
@@ -265,6 +641,10 @@ class AppStateCoordinator {
   ) async {
     final opSeq = ++_nextOperationSeq;
     try {
+      final barrier = _startupBarrier;
+      if (barrier != null && !barrier.isCompleted) {
+        await barrier.future;
+      }
       bool didSkip = false;
       final persisted = await _store.update(
         (current) {
@@ -449,4 +829,14 @@ class AppStateCoordinator {
       anchorMs: clampedAnchor,
     );
   }
+}
+
+final class _ConsistentJournalSnapshot {
+  const _ConsistentJournalSnapshot({
+    required this.batch,
+    required this.acceptedPlanGeneration,
+  });
+
+  final NativePendingEventsBatch batch;
+  final int acceptedPlanGeneration;
 }

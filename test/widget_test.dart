@@ -37,24 +37,23 @@ Future<ProviderContainer> _pumpTawtApp(
   tester.view.viewPadding = viewPadding;
   addTearDown(tester.view.reset);
 
-  final container = ProviderContainer(
-    overrides: [
-      sharedPreferencesProvider.overrideWithValue(prefs),
-      soundServiceProvider.overrideWithValue(const NoopSoundService()),
-      notificationServiceProvider
-          .overrideWithValue(const NoopNotificationService()),
-    ],
-  );
-  addTearDown(container.dispose);
-
   await tester.pumpWidget(
-    UncontrolledProviderScope(
-      container: container,
+    ProviderScope(
+      key: UniqueKey(),
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        soundServiceProvider.overrideWithValue(const NoopSoundService()),
+        notificationServiceProvider
+            .overrideWithValue(const NoopNotificationService()),
+      ],
       child: const TawtApp(),
     ),
   );
   await tester.pumpAndSettle();
-  return container;
+  return ProviderScope.containerOf(
+    tester.element(find.byType(TawtApp)),
+    listen: false,
+  );
 }
 
 void main() {

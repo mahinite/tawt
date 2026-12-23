@@ -8,6 +8,7 @@ import '../../features/settings/presentation/settings_notifier.dart';
 import '../../features/tasks/data/task_repository_impl.dart';
 import '../../features/tasks/domain/task_repository.dart';
 import '../../features/timer/data/timer_repository.dart';
+import '../background/native_event_journal_client.dart';
 import '../recovery/app_state_coordinator.dart';
 import '../recovery/app_state_recovery.dart';
 import '../recovery/app_state_store.dart';
@@ -67,10 +68,16 @@ final appStateStoreProvider = Provider<AppStateStore>((ref) {
   return SharedPrefsAppStateStore(ref.watch(keyValueStorageBackendProvider));
 });
 
+final nativeEventJournalClientProvider =
+    Provider<NativeEventJournalClient>((ref) {
+  return NativeEventJournalClient();
+});
+
 final appStateCoordinatorProvider = Provider<AppStateCoordinator>((ref) {
-  return AppStateCoordinator(
+  final coordinator = AppStateCoordinator(
     store: ref.watch(appStateStoreProvider),
     legacyBackend: ref.watch(keyValueStorageBackendProvider),
+    nativeEventJournalClient: ref.watch(nativeEventJournalClientProvider),
     onPersistError: (error, stackTrace) {
       FlutterError.reportError(
         FlutterErrorDetails(
@@ -82,6 +89,8 @@ final appStateCoordinatorProvider = Provider<AppStateCoordinator>((ref) {
       );
     },
   );
+  ref.onDispose(coordinator.dispose);
+  return coordinator;
 });
 
 /// Single-shot cold-start hydration/recovery evaluated once per container so
