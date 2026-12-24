@@ -18,6 +18,7 @@ import 'package:tawt/shared/providers/app_providers.dart';
 import 'package:tawt/shared/recovery/app_state_coordinator.dart';
 import 'package:tawt/shared/recovery/app_state_recovery.dart';
 import 'package:tawt/shared/recovery/app_state_store.dart';
+import 'package:tawt/shared/recovery/native_event_replayer.dart';
 import 'package:tawt/shared/recovery/persisted_app_state.dart';
 import 'package:tawt/shared/services/clock.dart';
 import 'package:tawt/shared/services/notification_service.dart';
@@ -318,6 +319,8 @@ Map<Object?, Object?> _planEvent({
 Map<Object?, Object?> _interruptionEvent({
   required int eventSeq,
   String type = 'interruptedByReboot',
+  String? planId,
+  int? planGeneration,
   required int occurredAtMs,
 }) {
   return <Object?, Object?>{
@@ -325,8 +328,8 @@ Map<Object?, Object?> _interruptionEvent({
     'eventSeq': eventSeq,
     'eventId': 'int-$eventSeq',
     'type': type,
-    'planId': null,
-    'planGeneration': null,
+    'planId': planId,
+    'planGeneration': planGeneration,
     'segmentId': null,
     'segmentIndex': null,
     'expectedMode': null,
@@ -948,6 +951,8 @@ void main() {
               _interruptionEvent(
                 eventSeq: 1,
                 type: 'interruptedByTaskRemoved',
+                planId: 'plan-3',
+                planGeneration: 3,
                 occurredAtMs: 700000, // 600s elapsed since sessionStartMs 100000
               ),
             ],
@@ -1826,6 +1831,291 @@ void main() {
 
       expect(container.read(timerProvider).running, isFalse);
       expect(notifications.cancelCount, cancelsAfterPause + 1);
+    });
+  });
+
+  group('Stage D1 live interruption ownership gate', () {
+    test(
+        'reconcileNativeEvents rejects unowned, blank-id, inactive, cancelled, mismatched, and pre-start interruptions while advancing watermarks and acking',
+        () async {
+      final cases = <({
+        String label,
+        int activeGen,
+        int cancelledGen,
+        String? planId,
+        int? planGen,
+        int occurredAtMs,
+      })>[
+        (
+          label: 'null planId and planGeneration',
+          activeGen: 5,
+          cancelledGen: 4,
+          planId: null,
+          planGen: null,
+          occurredAtMs: 500000,
+        ),
+        (
+          label: 'no active plan generation',
+          activeGen: PersistedAppState.noPlanGeneration,
+          cancelledGen: 4,
+          planId: 'plan-5',
+          planGen: 5,
+          occurredAtMs: 500000,
+        ),
+        (
+          label: 'cancelled or stale plan generation',
+          activeGen: 5,
+          cancelledGen: 4,
+          planId: 'plan-4',
+          planGen: 4,
+          occurredAtMs: 500000,
+        ),
+        (
+          label: 'mismatched higher plan generation',
+          activeGen: 5,
+          cancelledGen: 4,
+          planId: 'plan-6',
+          planGen: 6,
+          occurredAtMs: 500000,
+        ),
+        (
+          label: 'occurred before sessionStartMs',
+          activeGen: 5,
+          cancelledGen: 4,
+          planId: 'plan-5',
+          planGen: 5,
+          occurredAtMs: 99999,
+        ),
+      ];
+
+      for (final c in cases) {
+        final backend = _TestBackend({
+          PersistedAppState.storageKey: jsonEncode(_pausedPomodoro().toJson()),
+        });
+        var startupDone = false;
+        final ackedSeqs = <int>[];
+        mockChannel((call) async {
+          if (call.method == NativeEventJournalClient.methodGetJournalStatus) {
+            return _statusMap(
+              lastAssignedEventSeq: startupDone ? 1 : 0,
+              lastAckedEventSeq: 0,
+              acceptedPlanGeneration: c.planGen ?? 5,
+            );
+          }
+          if (call.method == NativeEventJournalClient.methodGetPendingEvents) {
+            if (!startupDone) {
+              return _batchMap(lastAssignedEventSeq: 0, lastAckedEventSeq: 0);
+            }
+            return _batchMap(
+              lastAssignedEventSeq: 1,
+              lastAckedEventSeq: 0,
+              events: [
+                _interruptionEvent(
+                  eventSeq: 1,
+                  type: 'interruptedByReboot',
+                  planId: c.planId,
+                  planGeneration: c.planGen,
+                  occurredAtMs: c.occurredAtMs,
+                ),
+              ],
+            );
+          }
+          if (call.method ==
+              NativeEventJournalClient.methodAcknowledgeEvents) {
+            final args = call.arguments as Map<Object?, Object?>;
+            ackedSeqs.add(args['throughEventSeq'] as int);
+            return _ackMap(ackedThroughEventSeq: 1, removedCount: 1);
+          }
+          throw UnimplementedError(call.method);
+        });
+
+        final coordinator = AppStateCoordinator(
+          store: SharedPrefsAppStateStore(backend),
+          legacyBackend: backend,
+          nativeEventJournalClient: NativeEventJournalClient(channel: channel),
+        );
+        addTearDown(coordinator.dispose);
+
+        await coordinator.hydrate(settings: manualSettings);
+        backend.data[PersistedAppState.storageKey] = jsonEncode(
+          _runningPomodoro(
+            revision: 4,
+            sessionStartMs: 100000,
+            sessionEndMs: 1600000,
+            checkpointMs: 130000,
+            activePlanGeneration: c.activeGen,
+            cancelledThroughPlanGeneration: c.cancelledGen,
+            tasks: [_makeTask(id: 't1', focusedMs: 5000)],
+          ).toJson(),
+        );
+        startupDone = true;
+
+        await coordinator.reconcileNativeEvents(
+          getSettings: () => manualSettings,
+        );
+
+        final committed = _readAggregate(backend)!;
+        expect(committed.timer.isRunning, isTrue, reason: c.label);
+        expect(committed.timer.remainingSeconds, 1470, reason: c.label);
+        expect(committed.tasks.single.focusedMs, 5000, reason: c.label);
+        expect(committed.activePlanGeneration, c.activeGen, reason: c.label);
+        expect(
+          committed.cancelledThroughPlanGeneration,
+          c.cancelledGen,
+          reason: c.label,
+        );
+        expect(committed.lastTaskEventSeq, 1, reason: c.label);
+        expect(committed.lastTimerEventSeq, 1, reason: c.label);
+        expect(
+          coordinator.lastReplayResult!.entries.single.disposition,
+          NativeEventDisposition.skippedUnmatchedOrStale,
+          reason: c.label,
+        );
+        expect(ackedSeqs, [1], reason: c.label);
+      }
+    });
+
+    test(
+        'NativeEventReplayer preserves conservative Stage C cold-start recovery when requireInterruptionOwnership is false',
+        () {
+      final base = _runningPomodoro(
+        sessionStartMs: 100000,
+        sessionEndMs: 1600000,
+        checkpointMs: 130000,
+        activePlanGeneration: 5,
+        cancelledThroughPlanGeneration: 4,
+        tasks: [_makeTask(id: 't1', focusedMs: 5000)],
+      );
+
+      final replay = NativeEventReplayer.replayEvents(
+        baseState: base,
+        events: const [
+          NativeEventRecord(
+            schemaVersion: 1,
+            eventSeq: 1,
+            eventId: 'legacy-reboot-1',
+            type: NativeEventType.interruptedByReboot,
+            occurredAtMs: 50000, // Pre-start + unowned legacy event
+          ),
+        ],
+        settings: manualSettings,
+        // Default is false (Stage C cold-start contract).
+      );
+
+      expect(replay.state.timer.isRunning, isFalse);
+      expect(replay.effectiveCutoffMs, 100000);
+      expect(replay.state.tasks.single.focusedMs, 5000);
+      expect(replay.state.timer.remainingSeconds, 1500);
+      expect(replay.state.activePlanGeneration,
+          PersistedAppState.noPlanGeneration);
+      expect(replay.state.cancelledThroughPlanGeneration, 5);
+      expect(replay.entries.single.disposition, NativeEventDisposition.applied);
+    });
+
+    test(
+        'blank planId is rejected by direct live replayer and fails closed at the MethodChannel bridge',
+        () async {
+      final base = _runningPomodoro(
+        sessionStartMs: 100000,
+        sessionEndMs: 1600000,
+        checkpointMs: 130000,
+        activePlanGeneration: 5,
+        cancelledThroughPlanGeneration: 4,
+        tasks: [_makeTask(id: 't1', focusedMs: 5000)],
+      );
+
+      final direct = NativeEventReplayer.replayEvents(
+        baseState: base,
+        events: const [
+          NativeEventRecord(
+            schemaVersion: 1,
+            eventSeq: 1,
+            eventId: 'blank-plan-id-1',
+            type: NativeEventType.interruptedByReboot,
+            planId: '   ',
+            planGeneration: 5,
+            occurredAtMs: 500000,
+          ),
+        ],
+        settings: manualSettings,
+        requireInterruptionOwnership: true,
+      );
+
+      expect(direct.state.timer.isRunning, isTrue);
+      expect(direct.state.timer.remainingSeconds, 1470);
+      expect(direct.state.tasks.single.focusedMs, 5000);
+      expect(direct.state.activePlanGeneration, 5);
+      expect(direct.state.lastTaskEventSeq, 1);
+      expect(direct.state.lastTimerEventSeq, 1);
+      expect(
+        direct.entries.single.disposition,
+        NativeEventDisposition.skippedUnmatchedOrStale,
+      );
+
+      // Over MethodChannel, Stage B rejects malformed blank planId strictly.
+      final backend = _TestBackend({
+        PersistedAppState.storageKey: jsonEncode(_pausedPomodoro().toJson()),
+      });
+      var startupDone = false;
+      final ackedSeqs = <int>[];
+      mockChannel((call) async {
+        if (call.method == NativeEventJournalClient.methodGetJournalStatus) {
+          return _statusMap(
+            lastAssignedEventSeq: startupDone ? 1 : 0,
+            lastAckedEventSeq: 0,
+            acceptedPlanGeneration: 5,
+          );
+        }
+        if (call.method == NativeEventJournalClient.methodGetPendingEvents) {
+          if (!startupDone) {
+            return _batchMap(lastAssignedEventSeq: 0, lastAckedEventSeq: 0);
+          }
+          return _batchMap(
+            lastAssignedEventSeq: 1,
+            lastAckedEventSeq: 0,
+            events: [
+              _interruptionEvent(
+                eventSeq: 1,
+                type: 'interruptedByReboot',
+                planId: '   ',
+                planGeneration: 5,
+                occurredAtMs: 500000,
+              ),
+            ],
+          );
+        }
+        if (call.method == NativeEventJournalClient.methodAcknowledgeEvents) {
+          final args = call.arguments as Map<Object?, Object?>;
+          ackedSeqs.add(args['throughEventSeq'] as int);
+          return _ackMap(ackedThroughEventSeq: 1, removedCount: 1);
+        }
+        throw UnimplementedError(call.method);
+      });
+
+      final coordinator = AppStateCoordinator(
+        store: SharedPrefsAppStateStore(backend),
+        legacyBackend: backend,
+        nativeEventJournalClient: NativeEventJournalClient(channel: channel),
+      );
+      addTearDown(coordinator.dispose);
+
+      await coordinator.hydrate(settings: manualSettings);
+      backend.data[PersistedAppState.storageKey] = jsonEncode(base.toJson());
+      startupDone = true;
+
+      await coordinator.reconcileNativeEvents(
+        getSettings: () => manualSettings,
+      );
+
+      final committed = _readAggregate(backend)!;
+      expect(coordinator.nativeJournalDegraded, isTrue);
+      expect(committed.timer.isRunning, isTrue);
+      expect(committed.timer.remainingSeconds, 1470);
+      expect(committed.tasks.single.focusedMs, 5000);
+      expect(committed.activePlanGeneration, 5);
+      expect(committed.lastTaskEventSeq, 0);
+      expect(committed.lastTimerEventSeq, 0);
+      expect(ackedSeqs, isEmpty);
     });
   });
 }

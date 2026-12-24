@@ -280,13 +280,10 @@ class TimerEngine {
       );
 
       final nextMode = nextModeFor(state, settings);
-      final bool autoStart;
+      final bool autoStart = settings.autoAdvance;
       int nextCycleCount = state.cycleCount;
 
-      if (state.mode == TimerMode.pomodoro) {
-        autoStart = settings.autoStartBreak;
-      } else {
-        autoStart = settings.autoStartPomodoro;
+      if (state.mode != TimerMode.pomodoro) {
         nextCycleCount = state.cycleCount + 1;
       }
 

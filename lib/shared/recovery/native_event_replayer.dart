@@ -205,6 +205,7 @@ abstract final class NativeEventReplayer {
     int? nativeAcceptedPlanGeneration,
     bool reconcilePlanGenerationFloor = false,
     bool requireFinalPausedIfRunning = false,
+    bool requireInterruptionOwnership = false,
   }) {
     final baseError = PersistedAppState.validate(baseState);
     if (baseError != null) {
@@ -290,6 +291,7 @@ abstract final class NativeEventReplayer {
         settings: settings,
         needTask: needTask,
         needTimer: needTimer,
+        requireInterruptionOwnership: requireInterruptionOwnership,
       );
 
       working = step.state;
@@ -372,6 +374,7 @@ abstract final class NativeEventReplayer {
     int? nativeAcceptedPlanGeneration,
     bool reconcilePlanGenerationFloor = false,
     bool requireFinalPausedIfRunning = false,
+    bool requireInterruptionOwnership = false,
   }) {
     return replayEvents(
       baseState: baseState,
@@ -380,6 +383,7 @@ abstract final class NativeEventReplayer {
       nativeAcceptedPlanGeneration: nativeAcceptedPlanGeneration,
       reconcilePlanGenerationFloor: reconcilePlanGenerationFloor,
       requireFinalPausedIfRunning: requireFinalPausedIfRunning,
+      requireInterruptionOwnership: requireInterruptionOwnership,
     );
   }
 
@@ -405,6 +409,7 @@ abstract final class NativeEventReplayer {
     required Settings settings,
     required bool needTask,
     required bool needTimer,
+    required bool requireInterruptionOwnership,
   }) {
     switch (event.type) {
       case NativeEventType.transitionExecuted:
@@ -649,6 +654,45 @@ abstract final class NativeEventReplayer {
             reason:
                 '${event.type.id} ignored because timer is paused or lacks valid window',
           );
+        }
+
+        if (requireInterruptionOwnership) {
+          final eventPlanId = event.planId;
+          final eventPlanGen = event.planGeneration;
+          final String? rejectionReason;
+          if (eventPlanId == null ||
+              !_isValidId(eventPlanId) ||
+              eventPlanGen == null ||
+              eventPlanGen < 0) {
+            rejectionReason =
+                '${event.type.id} rejected in live reconciliation: missing valid planId or planGeneration';
+          } else if (working.activePlanGeneration ==
+              PersistedAppState.noPlanGeneration) {
+            rejectionReason =
+                '${event.type.id} rejected in live reconciliation: no active plan generation';
+          } else if (eventPlanGen <= working.cancelledThroughPlanGeneration) {
+            rejectionReason =
+                '${event.type.id} rejected in live reconciliation: planGeneration $eventPlanGen is cancelled or stale';
+          } else if (eventPlanGen != working.activePlanGeneration) {
+            rejectionReason =
+                '${event.type.id} rejected in live reconciliation: planGeneration $eventPlanGen does not match active ${working.activePlanGeneration}';
+          } else if (event.occurredAtMs < startMs) {
+            rejectionReason =
+                '${event.type.id} rejected in live reconciliation: occurredAtMs ${event.occurredAtMs} is before sessionStartMs $startMs';
+          } else {
+            rejectionReason = null;
+          }
+
+          if (rejectionReason != null) {
+            return _EventStepResult(
+              state: working,
+              disposition: NativeEventDisposition.skippedUnmatchedOrStale,
+              appliedTaskDomain: false,
+              appliedTimerDomain: false,
+              mutatedDomainOrGeneration: false,
+              reason: rejectionReason,
+            );
+          }
         }
 
         // Strict session-window clamp: never below sessionStartMs, never above sessionEndMs.

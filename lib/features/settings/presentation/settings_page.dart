@@ -270,23 +270,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 _SectionHeading(label: 'Options', colors: colors),
                 const SizedBox(height: 12),
                 _ToggleRow(
-                  label: 'Auto start breaks',
-                  value: settings.autoStartBreak,
+                  label: 'Auto Advance',
+                  value: settings.autoAdvance,
                   colors: colors,
                   onChanged: (v) =>
-                      notifier.updateSettings(autoStartBreak: v),
+                      notifier.updateSettings(autoAdvance: v),
                 ),
                 const SizedBox(height: 8),
                 _ToggleRow(
-                  label: 'Auto start pomodoros',
-                  value: settings.autoStartPomodoro,
-                  colors: colors,
-                  onChanged: (v) =>
-                      notifier.updateSettings(autoStartPomodoro: v),
-                ),
-                const SizedBox(height: 8),
-                _ToggleRow(
-                  label: 'Auto advance tasks',
+                  label: 'Auto Complete Task',
                   value: settings.autoAdvanceTask,
                   colors: colors,
                   onChanged: (v) =>

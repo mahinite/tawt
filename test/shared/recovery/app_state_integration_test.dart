@@ -1403,7 +1403,7 @@ void main() {
       expect(env2.backend.writesTo(PersistedAppState.storageKey), 0);
     });
 
-    test('expired Pomodoro with autoStartBreak starts the transitioned non-zero break on explicit Play', () async {
+    test('expired Pomodoro with autoAdvance starts the transitioned non-zero break on explicit Play', () async {
       final startMs = DateTime.utc(2026, 1, 1, 12, 0, 0).millisecondsSinceEpoch;
       final endMs = startMs + 25 * 60000;
       final sounds = _RecordingSoundService();
@@ -1430,19 +1430,19 @@ void main() {
         soundServiceOverride: sounds,
       );
       env.container.read(settingsProvider.notifier).updateSettings(
-            autoStartBreak: true,
+            autoAdvance: true,
           );
       env.container.read(timerProvider);
       await env.coordinator.hydrate(settings: env.container.read(settingsProvider));
       await _flushAsync();
 
-      // Recovery itself stays paused at 00:00 even with autoStartBreak enabled.
+      // Recovery itself stays paused at 00:00 even with autoAdvance enabled.
       expect(env.container.read(timerProvider).running, isFalse);
       expect(env.container.read(timerProvider).mode, TimerMode.pomodoro);
       expect(env.container.read(timerProvider).remainingSeconds, 0);
       expect(sounds.chimeCount, 0);
 
-      // Explicit Play transitions to Short Break and honors autoStartBreak on it.
+      // Explicit Play transitions to Short Break and honors autoAdvance on it.
       env.container.read(timerProvider.notifier).start();
       await _flushAsync();
 

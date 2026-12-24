@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../shared/providers/app_providers.dart';
+import '../data/settings_repository.dart';
 import '../domain/settings.dart';
 
 final settingsProvider =
@@ -8,7 +11,17 @@ final settingsProvider =
 class SettingsNotifier extends Notifier<Settings> {
   @override
   Settings build() {
-    return ref.read(settingsRepositoryProvider).load();
+    final repo = ref.read(settingsRepositoryProvider);
+    if (repo is SharedPrefsSettingsRepository) {
+      final result = repo.loadWithMigration();
+      if (result.hasPendingPersistence) {
+        unawaited(
+          repo.persistPendingMigration(result).catchError((Object _, StackTrace _) {}),
+        );
+      }
+      return result.settings;
+    }
+    return repo.load();
   }
 
   void updateSettings({
@@ -16,11 +29,14 @@ class SettingsNotifier extends Notifier<Settings> {
     int? shortBreakLength,
     int? longBreakLength,
     int? longBreakInterval,
-    bool? autoStartBreak,
-    bool? autoStartPomodoro,
+    bool? autoAdvance,
     TaskTimerMode? taskTimerMode,
     bool? autoAdvanceTask,
     bool? soundEnabled,
+    String? notificationSoundUri,
+    bool clearNotificationSoundUri = false,
+    String? alarmSoundUri,
+    bool clearAlarmSoundUri = false,
     String? themeId,
     String? fontId,
   }) {
@@ -30,17 +46,24 @@ class SettingsNotifier extends Notifier<Settings> {
       shortBreakLength: shortBreakLength,
       longBreakLength: longBreakLength,
       longBreakInterval: longBreakInterval,
-      autoStartBreak: autoStartBreak,
-      autoStartPomodoro: autoStartPomodoro,
+      autoAdvance: autoAdvance,
       taskTimerMode: taskTimerMode,
       autoAdvanceTask: autoAdvanceTask,
       soundEnabled: soundEnabled,
+      notificationSoundUri: clearNotificationSoundUri
+          ? null
+          : (notificationSoundUri ?? state.notificationSoundUri),
+      alarmSoundUri: clearAlarmSoundUri
+          ? null
+          : (alarmSoundUri ?? state.alarmSoundUri),
       themeId: themeId,
       fontId: fontId,
       updatedAtMs: nowMs,
     );
     if (next == state) return;
     state = next;
-    ref.read(settingsRepositoryProvider).save(next);
+    unawaited(
+      ref.read(settingsRepositoryProvider).save(next).catchError((Object _, StackTrace _) {}),
+    );
   }
 }

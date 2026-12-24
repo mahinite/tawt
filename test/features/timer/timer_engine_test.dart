@@ -184,11 +184,8 @@ void main() {
     expect(state.mode, TimerMode.shortBreak);
   });
 
-  test('autoStartBreak and autoStartPomodoro trigger queued starts', () {
-    settings = settings.copyWith(
-      autoStartBreak: true,
-      autoStartPomodoro: true,
-    );
+  test('autoAdvance triggers queued starts for both Focus->Break and Break->Focus', () {
+    settings = settings.copyWith(autoAdvance: true);
 
     engine.start();
     clock.advance(const Duration(minutes: 25));
@@ -204,9 +201,32 @@ void main() {
     clock.advance(const Duration(minutes: 5));
     engine.tick();
     expect(state.mode, TimerMode.pomodoro);
+    expect(state.cycleCount, 1);
     expect(queuedAutoStarts.length, 1);
     queuedAutoStarts.removeLast()();
     expect(state.running, isTrue);
+  });
+
+  test('autoAdvance == false stays paused on both Focus->Break and Break->Focus', () {
+    settings = settings.copyWith(autoAdvance: false);
+
+    engine.start();
+    clock.advance(const Duration(minutes: 25));
+    engine.tick();
+
+    expect(state.mode, TimerMode.shortBreak);
+    expect(state.running, isFalse);
+    expect(state.cycleCount, 0);
+    expect(queuedAutoStarts, isEmpty);
+
+    engine.start();
+    clock.advance(const Duration(minutes: 5));
+    engine.tick();
+
+    expect(state.mode, TimerMode.pomodoro);
+    expect(state.running, isFalse);
+    expect(state.cycleCount, 1);
+    expect(queuedAutoStarts, isEmpty);
   });
 
   test('reconcileWithClock catches up background elapsed time without double sound',
@@ -412,11 +432,8 @@ void main() {
       expect(completedSessions, hasLength(1));
     });
 
-    test('honors autoStartBreak and autoStartPomodoro on the transitioned non-zero session', () {
-      settings = settings.copyWith(
-        autoStartBreak: true,
-        autoStartPomodoro: true,
-      );
+    test('honors autoAdvance on the transitioned non-zero session', () {
+      settings = settings.copyWith(autoAdvance: true);
 
       // Paused Pomodoro at 00:00 -> Short Break -> queued auto-start runs Short Break.
       state = const TimerState(

@@ -351,6 +351,7 @@ class AppStateCoordinator {
             nativeAcceptedPlanGeneration: snapshot.acceptedPlanGeneration,
             reconcilePlanGenerationFloor: false,
             requireFinalPausedIfRunning: false,
+            requireInterruptionOwnership: true,
           );
           replayResult = replay;
           if (!replay.changed) {
@@ -482,6 +483,7 @@ class AppStateCoordinator {
             nativeAcceptedPlanGeneration: snapshot.acceptedPlanGeneration,
             reconcilePlanGenerationFloor: isFreshMigratedOrCorrupt,
             requireFinalPausedIfRunning: true,
+            requireInterruptionOwnership: false,
           );
           replayResult = replay;
 

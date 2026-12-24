@@ -31,8 +31,7 @@ void main() {
         shortBreakLength: 5,
         longBreakLength: 15,
         longBreakInterval: 4,
-        autoStartBreak: true,
-        autoStartPomodoro: true,
+        autoAdvance: true,
         soundEnabled: true,
       );
       final running = _runningState(
@@ -88,8 +87,7 @@ void main() {
         shortBreakLength: 5,
         longBreakLength: 15,
         longBreakInterval: 4,
-        autoStartBreak: false,
-        autoStartPomodoro: false,
+        autoAdvance: false,
         soundEnabled: false,
       );
       final plan = TransitionPlanGenerator.generate(

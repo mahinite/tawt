@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -116,17 +117,18 @@ void main() {
       );
     });
 
-    test('toJson and fromJson round-trip taskTimerMode and existing fields', () {
+    test('toJson and fromJson round-trip taskTimerMode, autoAdvance, sound URIs, and existing fields', () {
       const original = Settings(
         pomodoroLength: 40,
         shortBreakLength: 8,
         longBreakLength: 20,
         longBreakInterval: 3,
-        autoStartBreak: true,
-        autoStartPomodoro: true,
+        autoAdvance: true,
         taskTimerMode: TaskTimerMode.stopwatch,
         autoAdvanceTask: false,
         soundEnabled: false,
+        notificationSoundUri: 'content://media/internal/audio/media/10',
+        alarmSoundUri: 'content://media/internal/audio/media/20',
         themeId: 'light',
         fontId: 'geist',
         updatedAtMs: 123456,
@@ -134,6 +136,14 @@ void main() {
 
       final json = original.toJson();
       expect(json['taskTimerMode'], 'stopwatch');
+      expect(json['autoAdvance'], isTrue);
+      expect(json.containsKey('autoStartBreak'), isFalse);
+      expect(json.containsKey('autoStartPomodoro'), isFalse);
+      expect(
+        json['notificationSoundUri'],
+        'content://media/internal/audio/media/10',
+      );
+      expect(json['alarmSoundUri'], 'content://media/internal/audio/media/20');
       expect(json['autoAdvanceTask'], isFalse);
 
       final restored = Settings.fromJson(json);
@@ -285,6 +295,291 @@ void main() {
       ) as Map<String, dynamic>;
       expect(savedAfterAuto['taskTimerMode'], 'timer');
       expect(savedAfterAuto['autoAdvanceTask'], isTrue);
+    });
+
+    test('SettingsNotifier updates and clears nullable sound URIs without affecting defaults', () async {
+      final env = await createContainer({});
+      final notifier = env.container.read(settingsProvider.notifier);
+
+      expect(env.container.read(settingsProvider).notificationSoundUri, isNull);
+      expect(env.container.read(settingsProvider).alarmSoundUri, isNull);
+
+      notifier.updateSettings(
+        notificationSoundUri: 'content://settings/system/notification_sound',
+        alarmSoundUri: 'content://settings/system/alarm_alert',
+      );
+      await (env.container.read(settingsRepositoryProvider)
+              as SharedPrefsSettingsRepository)
+          .pendingWrites;
+
+      var current = env.container.read(settingsProvider);
+      expect(
+        current.notificationSoundUri,
+        'content://settings/system/notification_sound',
+      );
+      expect(current.alarmSoundUri, 'content://settings/system/alarm_alert');
+
+      notifier.updateSettings(clearNotificationSoundUri: true);
+      await (env.container.read(settingsRepositoryProvider)
+              as SharedPrefsSettingsRepository)
+          .pendingWrites;
+      current = env.container.read(settingsProvider);
+      expect(current.notificationSoundUri, isNull);
+      expect(current.alarmSoundUri, 'content://settings/system/alarm_alert');
+
+      notifier.updateSettings(clearAlarmSoundUri: true);
+      await (env.container.read(settingsRepositoryProvider)
+              as SharedPrefsSettingsRepository)
+          .pendingWrites;
+      current = env.container.read(settingsProvider);
+      expect(current.alarmSoundUri, isNull);
+    });
+  });
+
+  group('Stage D1 autoAdvance migration, crash safety & independence', () {
+    test('migrates all four legacy autoStartBreak/autoStartPomodoro combinations', () {
+      const cases = <({bool brk, bool pomo, bool expected})>[
+        (brk: false, pomo: false, expected: false),
+        (brk: false, pomo: true, expected: true),
+        (brk: true, pomo: false, expected: true),
+        (brk: true, pomo: true, expected: true),
+      ];
+
+      for (final c in cases) {
+        final loaded = Settings.fromJson({
+          'autoStartBreak': c.brk,
+          'autoStartPomodoro': c.pomo,
+        });
+        expect(
+          loaded.autoAdvance,
+          c.expected,
+          reason: 'break=${c.brk}, pomodoro=${c.pomo}',
+        );
+        final serialized = loaded.toJson();
+        expect(serialized['autoAdvance'], c.expected);
+        expect(serialized.containsKey('autoStartBreak'), isFalse);
+        expect(serialized.containsKey('autoStartPomodoro'), isFalse);
+      }
+    });
+
+    test('preserves already-valid autoAdvance verbatim even when legacy keys disagree', () {
+      final keepFalse = Settings.fromJson({
+        'autoAdvance': false,
+        'autoStartBreak': true,
+        'autoStartPomodoro': true,
+      });
+      expect(keepFalse.autoAdvance, isFalse);
+
+      final keepTrue = Settings.fromJson({
+        'autoAdvance': true,
+        'autoStartBreak': false,
+        'autoStartPomodoro': false,
+      });
+      expect(keepTrue.autoAdvance, isTrue);
+    });
+
+    test('sound URIs default to null, ignore blank/non-string values, and clear cleanly', () {
+      const defaults = Settings();
+      expect(defaults.notificationSoundUri, isNull);
+      expect(defaults.alarmSoundUri, isNull);
+
+      final blank = Settings.fromJson({
+        'notificationSoundUri': '   ',
+        'alarmSoundUri': 123,
+      });
+      expect(blank.notificationSoundUri, isNull);
+      expect(blank.alarmSoundUri, isNull);
+
+      final withUris = defaults.copyWith(
+        notificationSoundUri: 'content://notif/1',
+        alarmSoundUri: 'content://alarm/2',
+      );
+      expect(withUris.notificationSoundUri, 'content://notif/1');
+      expect(withUris.alarmSoundUri, 'content://alarm/2');
+
+      final cleared = withUris.copyWith(notificationSoundUri: null);
+      expect(cleared.notificationSoundUri, isNull);
+      expect(cleared.alarmSoundUri, 'content://alarm/2');
+    });
+
+    test('autoAdvance is independent of autoAdvanceTask and TaskTimerMode.stopwatch', () {
+      const stopwatchAutoAdvance = Settings(
+        taskTimerMode: TaskTimerMode.stopwatch,
+        autoAdvanceTask: false,
+        autoAdvance: true,
+      );
+      expect(stopwatchAutoAdvance.autoAdvance, isTrue);
+      expect(stopwatchAutoAdvance.taskTimerMode, TaskTimerMode.stopwatch);
+      expect(stopwatchAutoAdvance.autoAdvanceTask, isFalse);
+
+      const timerBoth = Settings(
+        taskTimerMode: TaskTimerMode.timer,
+        autoAdvanceTask: true,
+        autoAdvance: true,
+      );
+      final toStopwatch = timerBoth.copyWith(
+        taskTimerMode: TaskTimerMode.stopwatch,
+      );
+      expect(toStopwatch.taskTimerMode, TaskTimerMode.stopwatch);
+      expect(toStopwatch.autoAdvanceTask, isFalse);
+      // Uncoupled: switching to Stopwatch must NOT turn off autoAdvance.
+      expect(toStopwatch.autoAdvance, isTrue);
+    });
+
+    test('two-phase migration durably writes autoAdvance before retiring legacy keys', () async {
+      SharedPreferences.setMockInitialValues({
+        SharedPrefsSettingsRepository.storageKey: jsonEncode({
+          'pomodoroLength': 30,
+          'autoStartBreak': true,
+          'autoStartPomodoro': false,
+        }),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final writes = <Map<String, dynamic>>[];
+
+      final repo = SharedPrefsSettingsRepository(
+        prefs,
+        setStringOverride: (key, value) async {
+          writes.add(jsonDecode(value) as Map<String, dynamic>);
+          return prefs.setString(key, value);
+        },
+      );
+
+      final result = repo.loadWithMigration();
+      expect(result.settings.autoAdvance, isTrue);
+      expect(result.needsMigrationWrite, isTrue);
+      expect(result.needsLegacyKeyCleanup, isTrue);
+
+      await repo.persistPendingMigration(result);
+
+      expect(writes, hasLength(2));
+      // Phase A: autoAdvance written WITH legacy keys still present.
+      expect(writes[0]['autoAdvance'], isTrue);
+      expect(writes[0]['autoStartBreak'], isTrue);
+      expect(writes[0]['autoStartPomodoro'], isFalse);
+
+      // Phase B: legacy keys retired after Phase A succeeded.
+      expect(writes[1]['autoAdvance'], isTrue);
+      expect(writes[1].containsKey('autoStartBreak'), isFalse);
+      expect(writes[1].containsKey('autoStartPomodoro'), isFalse);
+
+      // Subsequent load is a strict idempotent no-op.
+      final second = repo.loadWithMigration();
+      expect(second.settings.autoAdvance, isTrue);
+      expect(second.hasPendingPersistence, isFalse);
+      await repo.persistPendingMigration(second);
+      expect(writes, hasLength(2));
+    });
+
+    test('Phase A write failure aborts Phase B and leaves legacy keys intact', () async {
+      SharedPreferences.setMockInitialValues({
+        SharedPrefsSettingsRepository.storageKey: jsonEncode({
+          'autoStartBreak': false,
+          'autoStartPomodoro': true,
+        }),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      var attempts = 0;
+
+      final repo = SharedPrefsSettingsRepository(
+        prefs,
+        setStringOverride: (key, value) async {
+          attempts++;
+          return false; // Simulate durable write failure on Phase A.
+        },
+      );
+
+      final result = repo.loadWithMigration();
+      await repo.persistPendingMigration(result);
+
+      expect(attempts, 1);
+      final onDisk = jsonDecode(
+        prefs.getString(SharedPrefsSettingsRepository.storageKey)!,
+      ) as Map<String, dynamic>;
+      expect(onDisk.containsKey('autoAdvance'), isFalse);
+      expect(onDisk['autoStartBreak'], isFalse);
+      expect(onDisk['autoStartPomodoro'], isTrue);
+    });
+
+    test('recovery after crash between Phase A and Phase B preserves autoAdvance and cleans legacy keys', () async {
+      // Simulate Phase A having committed autoAdvance: false while legacy keys lingered.
+      SharedPreferences.setMockInitialValues({
+        SharedPrefsSettingsRepository.storageKey: jsonEncode({
+          'autoAdvance': false,
+          'autoStartBreak': true,
+          'autoStartPomodoro': true,
+        }),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final writes = <Map<String, dynamic>>[];
+
+      final repo = SharedPrefsSettingsRepository(
+        prefs,
+        setStringOverride: (key, value) async {
+          writes.add(jsonDecode(value) as Map<String, dynamic>);
+          return prefs.setString(key, value);
+        },
+      );
+
+      final result = repo.loadWithMigration();
+      expect(result.settings.autoAdvance, isFalse);
+      expect(result.needsMigrationWrite, isFalse);
+      expect(result.needsLegacyKeyCleanup, isTrue);
+
+      await repo.persistPendingMigration(result);
+
+      expect(writes, hasLength(1));
+      expect(writes.single['autoAdvance'], isFalse);
+      expect(writes.single.containsKey('autoStartBreak'), isFalse);
+      expect(writes.single.containsKey('autoStartPomodoro'), isFalse);
+    });
+
+    test('concurrent user update during Phase A prevents stale migration overwrite', () async {
+      SharedPreferences.setMockInitialValues({
+        SharedPrefsSettingsRepository.storageKey: jsonEncode({
+          'autoStartBreak': true,
+          'autoStartPomodoro': false,
+        }),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final phaseAStarted = Completer<void>();
+      final releasePhaseA = Completer<void>();
+      final writes = <Map<String, dynamic>>[];
+
+      final repo = SharedPrefsSettingsRepository(
+        prefs,
+        setStringOverride: (key, value) async {
+          final parsed = jsonDecode(value) as Map<String, dynamic>;
+          writes.add(parsed);
+          if (writes.length == 1) {
+            phaseAStarted.complete();
+            await releasePhaseA.future;
+          }
+          return prefs.setString(key, value);
+        },
+      );
+
+      final loadResult = repo.loadWithMigration();
+      expect(loadResult.settings.autoAdvance, isTrue);
+
+      final migrationFuture = repo.persistPendingMigration(loadResult);
+      await phaseAStarted.future;
+
+      // User explicitly disables autoAdvance while migration Phase A is in flight.
+      final saveFuture = repo.save(
+        loadResult.settings.copyWith(autoAdvance: false, updatedAtMs: 999),
+      );
+      releasePhaseA.complete();
+
+      await Future.wait([migrationFuture, saveFuture]);
+
+      final finalOnDisk = jsonDecode(
+        prefs.getString(SharedPrefsSettingsRepository.storageKey)!,
+      ) as Map<String, dynamic>;
+      expect(finalOnDisk['autoAdvance'], isFalse);
+      expect(finalOnDisk['updatedAtMs'], 999);
+      expect(finalOnDisk.containsKey('autoStartBreak'), isFalse);
+      expect(finalOnDisk.containsKey('autoStartPomodoro'), isFalse);
     });
   });
 }
