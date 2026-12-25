@@ -169,14 +169,16 @@ class TimerEngine {
     final state = _getTimerState();
     if (!state.running || state.endTimestampMs == null) return;
 
-    final remaining = _computeRemaining(state.endTimestampMs!);
+    final nowMs = _clock.nowMs();
+    final diffMs = state.endTimestampMs! - nowMs;
+    final remaining = remainingSecondsFromDiffMs(diffMs);
     _setTimerState(state.copyWith(remainingSeconds: remaining));
 
     if (state.mode == TimerMode.pomodoro) {
       _onPomodoroTick(remaining, state.cycleCount);
     }
 
-    if (remaining <= 0) {
+    if (diffMs <= 0) {
       // Notification already fired while backgrounded; suppress duplicate chime.
       _completeCurrentSession(playSound: false);
     } else {
@@ -193,14 +195,16 @@ class TimerEngine {
     final state = _getTimerState();
     if (!state.running || state.endTimestampMs == null) return;
 
-    final remaining = _computeRemaining(state.endTimestampMs!);
+    final nowMs = _clock.nowMs();
+    final diffMs = state.endTimestampMs! - nowMs;
+    final remaining = remainingSecondsFromDiffMs(diffMs);
     _setTimerState(state.copyWith(remainingSeconds: remaining));
 
     if (state.mode == TimerMode.pomodoro) {
       _onPomodoroTick(remaining, state.cycleCount);
     }
 
-    if (remaining <= 0) {
+    if (diffMs <= 0) {
       _completeCurrentSession(playSound: true);
     }
   }
@@ -236,10 +240,17 @@ class TimerEngine {
     };
   }
 
+  /// Converts remaining milliseconds to whole display seconds using ceiling
+  /// rounding for positive values so `1..999 ms` displays as `1` second and
+  /// only `diffMs <= 0` yields `0` seconds.
+  static int remainingSecondsFromDiffMs(int diffMs) {
+    if (diffMs <= 0) return 0;
+    return (diffMs + 999) ~/ 1000;
+  }
+
   int _computeRemaining(int endTimestampMs) {
     final diffMs = endTimestampMs - _clock.nowMs();
-    if (diffMs <= 0) return 0;
-    return diffMs ~/ 1000;
+    return remainingSecondsFromDiffMs(diffMs);
   }
 
   void _completeCurrentSession({required bool playSound}) {

@@ -34,8 +34,9 @@ class _TawtAppState extends ConsumerState<TawtApp> {
   }
 
   void _handleAppForegrounded() {
+    final wasRunning = ref.read(timerProvider).running;
     ref.read(timerProvider.notifier).reconcileWithClock();
-    if (!ref.read(timerProvider).running) {
+    if (!wasRunning && !ref.read(timerProvider).running) {
       unawaited(ref.read(notificationServiceProvider).cancelScheduled());
     }
     unawaited(

@@ -496,4 +496,189 @@ void main() {
       expect(soundCount, 0);
     });
   });
+
+  group('Stage D2 deadline completion accuracy & schedule ownership', () {
+    test('tick() does not complete or cancel schedule during final 999 ms', () {
+      engine.start();
+      final endMs = state.endTimestampMs!;
+
+      // Advance to 999 ms before deadline.
+      clock.advance(const Duration(minutes: 25) - const Duration(milliseconds: 999));
+      engine.tick();
+      expect(state.running, isTrue);
+      expect(state.mode, TimerMode.pomodoro);
+      expect(state.remainingSeconds, 1);
+      expect(completedSessions, isEmpty);
+      expect(soundCount, 0);
+      expect(schedules, [(endMs, TimerMode.pomodoro)]);
+
+      // Advance to 500 ms before deadline.
+      clock.advance(const Duration(milliseconds: 499));
+      engine.tick();
+      expect(state.running, isTrue);
+      expect(state.remainingSeconds, 1);
+      expect(completedSessions, isEmpty);
+      expect(schedules, [(endMs, TimerMode.pomodoro)]);
+
+      // Advance to 1 ms before deadline.
+      clock.advance(const Duration(milliseconds: 499));
+      engine.tick();
+      expect(state.running, isTrue);
+      expect(state.remainingSeconds, 1);
+      expect(completedSessions, isEmpty);
+      expect(soundCount, 0);
+      expect(schedules, [(endMs, TimerMode.pomodoro)]);
+
+      // Exact deadline completes and plays sound once.
+      clock.advance(const Duration(milliseconds: 1));
+      engine.tick();
+      expect(state.running, isFalse);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(completedSessions, hasLength(1));
+      expect(soundCount, 1);
+      expect(schedules, [
+        (endMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+      ]);
+    });
+
+    test('tick() completes when overdue past deadline', () {
+      engine.start();
+      final endMs = state.endTimestampMs!;
+
+      clock.advance(const Duration(minutes: 25, milliseconds: 250));
+      engine.tick();
+
+      expect(state.running, isFalse);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(completedSessions, hasLength(1));
+      expect(soundCount, 1);
+      expect(schedules, [
+        (endMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+      ]);
+    });
+
+    test('reconcileWithClock() stays running during final 999 ms and completes at/after deadline', () {
+      engine.start();
+      final endMs = state.endTimestampMs!;
+
+      // 999 ms before deadline: stays running at 00:01, keeps schedule.
+      clock.advance(const Duration(minutes: 25) - const Duration(milliseconds: 999));
+      engine.reconcileWithClock();
+      expect(state.running, isTrue);
+      expect(state.remainingSeconds, 1);
+      expect(completedSessions, isEmpty);
+      expect(schedules, [(endMs, TimerMode.pomodoro)]);
+
+      // 1 ms before deadline: still running at 00:01, keeps schedule.
+      clock.advance(const Duration(milliseconds: 998));
+      engine.reconcileWithClock();
+      expect(state.running, isTrue);
+      expect(state.remainingSeconds, 1);
+      expect(completedSessions, isEmpty);
+      expect(schedules, [(endMs, TimerMode.pomodoro)]);
+
+      // Exact deadline: completes silently (playSound: false).
+      clock.advance(const Duration(milliseconds: 1));
+      engine.reconcileWithClock();
+      expect(state.running, isFalse);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(completedSessions, hasLength(1));
+      expect(soundCount, 0);
+      expect(schedules, [
+        (endMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+      ]);
+    });
+
+    test('reconcileWithClock() completes silently when overdue', () {
+      engine.start();
+      final endMs = state.endTimestampMs!;
+
+      clock.advance(const Duration(minutes: 25, seconds: 5));
+      engine.reconcileWithClock();
+
+      expect(state.running, isFalse);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(completedSessions, hasLength(1));
+      expect(soundCount, 0);
+      expect(schedules, [
+        (endMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+      ]);
+    });
+
+    test('autoAdvance schedules next session after cancel without cancelling the next session', () {
+      settings = settings.copyWith(autoAdvance: true);
+
+      engine.start();
+      final focusEndMs = state.endTimestampMs!;
+
+      // Final 999 ms: must not auto-advance or cancel early.
+      clock.advance(const Duration(minutes: 25) - const Duration(milliseconds: 1));
+      engine.tick();
+      expect(state.running, isTrue);
+      expect(state.mode, TimerMode.pomodoro);
+      expect(queuedAutoStarts, isEmpty);
+      expect(schedules, [(focusEndMs, TimerMode.pomodoro)]);
+
+      // Exact deadline: cancels completed Focus once, queues next-session start.
+      clock.advance(const Duration(milliseconds: 1));
+      engine.tick();
+      expect(state.running, isFalse);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(queuedAutoStarts, hasLength(1));
+      expect(schedules, [
+        (focusEndMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+      ]);
+
+      // Run queued auto-start: schedules Short Break with no trailing cancel.
+      queuedAutoStarts.removeLast()();
+      final breakEndMs = state.endTimestampMs!;
+      expect(state.running, isTrue);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(schedules, [
+        (focusEndMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+        (breakEndMs, TimerMode.shortBreak),
+      ]);
+    });
+
+    test('autoAdvance disabled clears completed schedule once and stays paused', () {
+      settings = settings.copyWith(autoAdvance: false);
+
+      engine.start();
+      final focusEndMs = state.endTimestampMs!;
+
+      clock.advance(const Duration(minutes: 25));
+      engine.tick();
+
+      expect(state.running, isFalse);
+      expect(state.mode, TimerMode.shortBreak);
+      expect(queuedAutoStarts, isEmpty);
+      expect(schedules, [
+        (focusEndMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+      ]);
+    });
+
+    test('explicit pause during final 999 ms preserves 1 second and cancels scheduled notification', () {
+      engine.start();
+      final endMs = state.endTimestampMs!;
+
+      clock.advance(const Duration(minutes: 25) - const Duration(milliseconds: 450));
+      engine.pause();
+
+      expect(state.running, isFalse);
+      expect(state.mode, TimerMode.pomodoro);
+      expect(state.remainingSeconds, 1);
+      expect(completedSessions, isEmpty);
+      expect(schedules, [
+        (endMs, TimerMode.pomodoro),
+        (null, TimerMode.pomodoro),
+      ]);
+    });
+  });
 }
