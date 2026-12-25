@@ -9,19 +9,26 @@ import java.util.concurrent.locks.ReentrantLock
  * and [InstalledPlanStore].
  *
  * Owns the shared fair [ReentrantLock] so all journal mutations, reads,
- * acknowledgements, bounds registrations, and plan install/cancel operations
+ * acknowledgements, bounds registrations, plan install/cancel operations,
+ * boundary handling, boot recovery, and D5 service/action coordination
  * cannot race with one another.
  *
- * Intentionally does NOT implement timer transitions, task accounting, alarms,
- * foreground services, or notifications.
+ * Intentionally does NOT implement timer math, task accounting, or D6 audio.
  */
 class BackgroundExecutionCoordinator(
   private val store: NativeEventJournalStore,
   private val planStore: InstalledPlanStore? = null,
   private val alarmScheduler: PlanAlarmScheduler? = null,
   private val legacyCleaner: LegacyNotificationCleaner? = null,
+  private val serviceController: TimerServiceController? = null,
 ) {
   private val lock = ReentrantLock(true)
+
+  @Volatile
+  private var lastServiceStartError: TimerServiceStartResult.Failure? = null
+
+  /** Returns the most recent foreground-service start failure, or `null` if healthy/stopped. */
+  fun getLastServiceStartError(): TimerServiceStartResult.Failure? = lastServiceStartError
 
   /** Forces a fresh disk load and validation under the shared lock. */
   fun load(): JournalStatus = withLock {
@@ -141,22 +148,30 @@ class BackgroundExecutionCoordinator(
     )
     val installResult = activePlanStore.installValidatedPlan(plan)
 
-    val scheduler = alarmScheduler ?: return@runWithClearJournalBarrier installResult
-    if (previousSnapshot.active && previousSnapshot.plan != null) {
-      scheduler.cancelSegment(
-        planGeneration = previousSnapshot.plan.planGeneration,
-        segmentIndex = previousSnapshot.currentSegmentIndex,
-      )
+    val scheduler = alarmScheduler
+    if (scheduler != null) {
+      if (previousSnapshot.active && previousSnapshot.plan != null) {
+        scheduler.cancelSegment(
+          planGeneration = previousSnapshot.plan.planGeneration,
+          segmentIndex = previousSnapshot.currentSegmentIndex,
+        )
+      }
+
+      val scheduleResult = scheduler.scheduleSegment(plan = plan, segment = plan.segments[0])
+      if (scheduleResult is AlarmScheduleResult.Scheduled) {
+        activePlanStore.setActiveAlarmArmed(
+          expectedPlanId = plan.planId,
+          expectedPlanGeneration = plan.planGeneration,
+          expectedSegmentIndex = 0,
+          armed = true,
+        )
+      }
     }
 
-    val scheduleResult = scheduler.scheduleSegment(plan = plan, segment = plan.segments[0])
-    if (scheduleResult is AlarmScheduleResult.Scheduled) {
-      activePlanStore.setActiveAlarmArmed(
-        expectedPlanId = plan.planId,
-        expectedPlanGeneration = plan.planGeneration,
-        expectedSegmentIndex = 0,
-        armed = true,
-      )
+    startOrUpdateServiceForPlan(plan, 0)
+
+    if (scheduler == null) {
+      return@runWithClearJournalBarrier installResult
     }
     InstallPlanResult(
       installed = true,
@@ -167,7 +182,7 @@ class BackgroundExecutionCoordinator(
   /**
    * Cancels the active plan (or advances the inactive cancellation tombstone)
    * inside the shared fair lock and clear-journal barrier, cancelling any armed
-   * boundary alarm for the previously active plan.
+   * boundary alarm and stopping the foreground service for the previously active plan.
    */
   fun cancelPlan(planGeneration: Long, reason: String): CancelPlanResult = runWithClearJournalBarrier {
     val activePlanStore = requirePlanStore()
@@ -179,6 +194,7 @@ class BackgroundExecutionCoordinator(
         planGeneration = previousSnapshot.plan.planGeneration,
         segmentIndex = previousSnapshot.currentSegmentIndex,
       )
+      stopServiceAndClearError()
     }
     cancelResult
   }
@@ -342,6 +358,7 @@ class BackgroundExecutionCoordinator(
         JournalErrorCode.PLAN_ALREADY_EXHAUSTED -> {
           alarmScheduler?.cancelSegment(plan.planGeneration, segment.segmentIndex)
           tryDeactivateQuietly(activePlanStore, plan.planId, plan.planGeneration)
+          stopServiceAndClearError()
           return@withLock BoundaryHandlingResult(
             outcome = BoundaryHandlingOutcome.IGNORED_DUPLICATE,
             planId = plan.planId,
@@ -430,6 +447,7 @@ class BackgroundExecutionCoordinator(
       }
 
       alarmScheduler?.cancelSegment(plan.planGeneration, segment.segmentIndex)
+      startOrUpdateServiceForPlan(plan, nextIndex)
 
       val scheduler = alarmScheduler
       if (scheduler == null) {
@@ -515,6 +533,7 @@ class BackgroundExecutionCoordinator(
     try {
       activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
     } catch (e: Exception) {
+      stopServiceAndClearError()
       return@withLock BoundaryHandlingResult(
         outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
         planId = plan.planId,
@@ -523,6 +542,7 @@ class BackgroundExecutionCoordinator(
         message = e.message ?: "Failed to deactivate exhausted plan",
       )
     }
+    stopServiceAndClearError()
 
     BoundaryHandlingResult(
       outcome = BoundaryHandlingOutcome.EXHAUSTED,
@@ -585,6 +605,7 @@ class BackgroundExecutionCoordinator(
     }
 
     if (!snapshot.active || snapshot.plan == null) {
+      stopServiceAndClearError()
       return@withLock BootRecoveryResult(
         outcome = BootRecoveryOutcome.NO_ACTIVE_PLAN,
         legacyCleanupOk = legacyCleanupOk,
@@ -597,6 +618,7 @@ class BackgroundExecutionCoordinator(
     val hadElapsedBoundary = plan.segments[currentIndex].endMs <= safeNowMs
 
     alarmScheduler?.cancelSegment(plan.planGeneration, currentIndex)
+    stopServiceAndClearError()
     try {
       activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
     } catch (e: Exception) {
@@ -771,6 +793,267 @@ class BackgroundExecutionCoordinator(
     }
   }
 
+  /**
+   * Handles best-effort Recents swipe-away (`TimerForegroundService.onTaskRemoved`).
+   *
+   * - Stops the foreground service and clears ongoing notification ID `2001`.
+   * - When an active plan exists, cancels its armed alarm, deactivates the plan
+   *   preserving `highestPlanGeneration`, and appends `INTERRUPTED_BY_TASK_REMOVED`
+   *   tagged with the exact `(planId, planGeneration)`.
+   * - When storage is unavailable/corrupt or no active plan exists, emits NO
+   *   unowned interruption event.
+   */
+  fun handleTaskRemoved(nowMs: Long): TaskRemovedResult = withLock {
+    val activePlanStore = planStore ?: run {
+      stopServiceAndClearError()
+      return@withLock TaskRemovedResult(
+        outcome = TaskRemovedOutcome.STORAGE_UNAVAILABLE,
+        message = "Installed plan store is not configured",
+      )
+    }
+
+    val status = try {
+      activePlanStore.load()
+    } catch (e: Exception) {
+      stopServiceAndClearError()
+      return@withLock TaskRemovedResult(
+        outcome = TaskRemovedOutcome.STORAGE_UNAVAILABLE,
+        message = e.message ?: "Failed to load installed plan store",
+      )
+    }
+    if (status.health != InstalledPlanHealth.HEALTHY) {
+      stopServiceAndClearError()
+      return@withLock TaskRemovedResult(
+        outcome = TaskRemovedOutcome.STORAGE_UNAVAILABLE,
+        message = status.errorMessage ?: "Installed plan store is ${status.health.id}",
+      )
+    }
+
+    val snapshot = try {
+      activePlanStore.getSnapshot()
+    } catch (e: Exception) {
+      stopServiceAndClearError()
+      return@withLock TaskRemovedResult(
+        outcome = TaskRemovedOutcome.STORAGE_UNAVAILABLE,
+        message = e.message ?: "Failed to read installed plan snapshot",
+      )
+    }
+
+    if (!snapshot.active || snapshot.plan == null) {
+      stopServiceAndClearError()
+      return@withLock TaskRemovedResult(outcome = TaskRemovedOutcome.NO_ACTIVE_PLAN)
+    }
+
+    val plan = snapshot.plan
+    val currentIndex = snapshot.currentSegmentIndex
+    alarmScheduler?.cancelSegment(plan.planGeneration, currentIndex)
+    stopServiceAndClearError()
+
+    try {
+      activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
+    } catch (e: Exception) {
+      return@withLock TaskRemovedResult(
+        outcome = TaskRemovedOutcome.STORAGE_UNAVAILABLE,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        message = e.message ?: "Failed to deactivate plan on task removal",
+      )
+    }
+
+    val eventId = PlanAlarmConstants.buildDeterministicEventId(
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      suffix = "taskRemoved",
+    )
+    try {
+      store.appendEvent(
+        EventAppendRequest(
+          eventId = eventId,
+          type = NativeEventType.INTERRUPTED_BY_TASK_REMOVED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          occurredAtMs = maxOf(0L, nowMs),
+        ),
+      )
+    } catch (e: NativeJournalException) {
+      if (e.errorCode != JournalErrorCode.DUPLICATE_EVENT &&
+        e.errorCode != JournalErrorCode.DUPLICATE_EVENT_ID
+      ) {
+        return@withLock TaskRemovedResult(
+          outcome = TaskRemovedOutcome.JOURNAL_FAILED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          message = e.message,
+        )
+      }
+    }
+
+    TaskRemovedResult(
+      outcome = TaskRemovedOutcome.INTERRUPTED_ACTIVE_PLAN,
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+    )
+  }
+
+  /**
+   * Handles a notification shade action delivered by [NotificationActionReceiver].
+   *
+   * - `SKIP` (reserved) and `DISMISS_ALARM` (Stage D6) return `IGNORED_DEFERRED`
+   *   without mutating plans, alarms, service state, or the journal.
+   * - `PAUSE` and `STOP` both share the conservative non-resetting, non-skipping
+   *   paused contract: cancel alarm, deactivate matching plan preserving
+   *   `highestPlanGeneration`, stop the service (removing ID `2001`), and journal
+   *   `INTERRUPTED_BY_TASK_REMOVED` tagged with the exact `(planId, planGeneration)`.
+   * - Stale actions targeting a replaced/different plan return `IGNORED_STALE_PLAN`
+   *   with zero side effects.
+   */
+  fun handleNotificationAction(
+    action: NotificationAction,
+    expectedPlanId: String,
+    expectedPlanGeneration: Long,
+    nowMs: Long,
+  ): NotificationActionResult = withLock {
+    if (!action.isImplementedInD5) {
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.IGNORED_DEFERRED,
+        action = action,
+        planId = expectedPlanId,
+        planGeneration = expectedPlanGeneration,
+      )
+    }
+
+    val activePlanStore = planStore ?: return@withLock NotificationActionResult(
+      outcome = NotificationActionOutcome.FAILED_STORAGE,
+      action = action,
+      planId = expectedPlanId,
+      planGeneration = expectedPlanGeneration,
+      message = "Installed plan store is not configured",
+    )
+
+    val status = try {
+      activePlanStore.load()
+    } catch (e: Exception) {
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.FAILED_STORAGE,
+        action = action,
+        planId = expectedPlanId,
+        planGeneration = expectedPlanGeneration,
+        message = e.message ?: "Failed to load installed plan store",
+      )
+    }
+    if (status.health != InstalledPlanHealth.HEALTHY) {
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.FAILED_STORAGE,
+        action = action,
+        planId = expectedPlanId,
+        planGeneration = expectedPlanGeneration,
+        message = status.errorMessage ?: "Installed plan store is ${status.health.id}",
+      )
+    }
+
+    val snapshot = try {
+      activePlanStore.getSnapshot()
+    } catch (e: Exception) {
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.FAILED_STORAGE,
+        action = action,
+        planId = expectedPlanId,
+        planGeneration = expectedPlanGeneration,
+        message = e.message ?: "Failed to read installed plan snapshot",
+      )
+    }
+
+    if (!snapshot.active || snapshot.plan == null) {
+      stopServiceAndClearError()
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.IGNORED_INACTIVE,
+        action = action,
+        planId = expectedPlanId,
+        planGeneration = expectedPlanGeneration,
+      )
+    }
+
+    val plan = snapshot.plan
+    if (plan.planId != expectedPlanId || plan.planGeneration != expectedPlanGeneration) {
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.IGNORED_STALE_PLAN,
+        action = action,
+        planId = expectedPlanId,
+        planGeneration = expectedPlanGeneration,
+      )
+    }
+
+    alarmScheduler?.cancelSegment(plan.planGeneration, snapshot.currentSegmentIndex)
+    stopServiceAndClearError()
+
+    try {
+      activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
+    } catch (e: Exception) {
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.FAILED_STORAGE,
+        action = action,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        message = e.message ?: "Failed to deactivate plan for notification action",
+      )
+    }
+
+    val suffix = when (action) {
+      NotificationAction.PAUSE -> "notifPause"
+      NotificationAction.STOP -> "notifStop"
+      else -> error("Unsupported D5 notification action: $action")
+    }
+    val eventId = PlanAlarmConstants.buildDeterministicEventId(
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      suffix = suffix,
+    )
+    try {
+      store.appendEvent(
+        EventAppendRequest(
+          eventId = eventId,
+          type = NativeEventType.INTERRUPTED_BY_TASK_REMOVED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          occurredAtMs = maxOf(0L, nowMs),
+        ),
+      )
+    } catch (e: NativeJournalException) {
+      if (e.errorCode != JournalErrorCode.DUPLICATE_EVENT &&
+        e.errorCode != JournalErrorCode.DUPLICATE_EVENT_ID
+      ) {
+        return@withLock NotificationActionResult(
+          outcome = NotificationActionOutcome.FAILED_JOURNAL,
+          action = action,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          message = e.message,
+        )
+      }
+    }
+
+    NotificationActionResult(
+      outcome = NotificationActionOutcome.APPLIED_PAUSED,
+      action = action,
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+    )
+  }
+
+  private fun startOrUpdateServiceForPlan(plan: TransitionPlan, segmentIndex: Int) {
+    val controller = serviceController ?: return
+    val content = OngoingNotificationMapper.fromPlan(plan, segmentIndex) ?: return
+    lastServiceStartError = when (val result = controller.startOrUpdate(content)) {
+      is TimerServiceStartResult.Started -> null
+      is TimerServiceStartResult.Failure -> result
+    }
+  }
+
+  private fun stopServiceAndClearError() {
+    serviceController?.stop()
+    lastServiceStartError = null
+  }
+
   private fun tryDeactivateQuietly(
     activePlanStore: InstalledPlanStore,
     planId: String,
@@ -828,11 +1111,13 @@ class BackgroundExecutionCoordinator(
           val planStore = InstalledPlanStore(planFileIO)
           val alarmScheduler = PlanAlarmScheduler(AndroidAlarmManagerGateway(appContext))
           val legacyCleaner = AndroidLegacyNotificationCleanup(appContext)
+          val serviceController = AndroidTimerServiceController(appContext)
           BackgroundExecutionCoordinator(
             store = store,
             planStore = planStore,
             alarmScheduler = alarmScheduler,
             legacyCleaner = legacyCleaner,
+            serviceController = serviceController,
           ).also { sharedInstance = it }
         }
       }
@@ -898,5 +1183,38 @@ data class ExactAlarmPermissionResult(
   val planGeneration: Long? = null,
   val eventRecorded: Boolean = false,
   val scheduleMode: AlarmScheduleMode? = null,
+  val message: String? = null,
+)
+
+/** Outcome returned by [BackgroundExecutionCoordinator.handleTaskRemoved]. */
+enum class TaskRemovedOutcome {
+  NO_ACTIVE_PLAN,
+  INTERRUPTED_ACTIVE_PLAN,
+  STORAGE_UNAVAILABLE,
+  JOURNAL_FAILED,
+}
+
+data class TaskRemovedResult(
+  val outcome: TaskRemovedOutcome,
+  val planId: String? = null,
+  val planGeneration: Long? = null,
+  val message: String? = null,
+)
+
+/** Outcome returned by [BackgroundExecutionCoordinator.handleNotificationAction]. */
+enum class NotificationActionOutcome {
+  APPLIED_PAUSED,
+  IGNORED_DEFERRED,
+  IGNORED_INACTIVE,
+  IGNORED_STALE_PLAN,
+  FAILED_STORAGE,
+  FAILED_JOURNAL,
+}
+
+data class NotificationActionResult(
+  val outcome: NotificationActionOutcome,
+  val action: NotificationAction,
+  val planId: String? = null,
+  val planGeneration: Long? = null,
   val message: String? = null,
 )
