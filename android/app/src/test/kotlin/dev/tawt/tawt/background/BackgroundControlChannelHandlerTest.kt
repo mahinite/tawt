@@ -67,7 +67,7 @@ private class TestJvmFileOps : AtomicFileOps {
 }
 
 private class FakePlatformBridge(
-  var capabilities: PlatformBackgroundCapabilities = PlatformBackgroundCapabilities(
+  var currentCapabilities: PlatformBackgroundCapabilities = PlatformBackgroundCapabilities(
     sdkInt = 34,
     notificationsEnabled = true,
     postNotificationsGranted = true,
@@ -79,7 +79,7 @@ private class FakePlatformBridge(
   var openSettingsCalls: Int = 0
   var requestPermissionCalls: Int = 0
 
-  override fun getCapabilities(): PlatformBackgroundCapabilities = capabilities
+  override fun getCapabilities(): PlatformBackgroundCapabilities = currentCapabilities
 
   override fun openExactAlarmSettings(): ExactAlarmSettingsResult {
     openSettingsCalls++

@@ -115,7 +115,7 @@ class StageD5ServiceAndNotificationTest {
   ): TransitionPlan {
     val s0End = startMs + 1_500_000L
     val s1End = s0End + 300_000L
-    val s2End = s1End + 900_000L
+    val s2End = s1End + 1_500_000L
     return TransitionPlan(
       planId = planId,
       planGeneration = planGeneration,
@@ -125,11 +125,37 @@ class StageD5ServiceAndNotificationTest {
       segments = listOf(
         TransitionSegment(0, "$planId:0", NativeTimerMode.POMODORO, 0, startMs, s0End, 1_500, true),
         TransitionSegment(1, "$planId:1", NativeTimerMode.SHORT_BREAK, 0, s0End, s1End, 300, true),
-        TransitionSegment(2, "$planId:2", NativeTimerMode.LONG_BREAK, 1, s1End, s2End, 900, false),
+        TransitionSegment(2, "$planId:2", NativeTimerMode.POMODORO, 1, s1End, s2End, 1_500, false),
+      ),
+      terminalState = TerminalPausedState(
+        mode = NativeTimerMode.SHORT_BREAK,
+        cycleCount = 1,
+        remainingSeconds = 300,
+        stopReason = TransitionPlanStopReason.PLAN_EXHAUSTED,
+      ),
+    )
+  }
+
+  private fun longBreakPlan(
+    planId: String = "plan-d5-long",
+    planGeneration: Long = 2L,
+    startMs: Long = baseStartMs,
+  ): TransitionPlan {
+    val s0End = startMs + 1_500_000L
+    val s1End = s0End + 900_000L
+    return TransitionPlan(
+      planId = planId,
+      planGeneration = planGeneration,
+      createdAtMs = startMs,
+      sourceAggregateRevision = 1L,
+      soundEnabled = true,
+      segments = listOf(
+        TransitionSegment(0, "$planId:0", NativeTimerMode.POMODORO, 0, startMs, s0End, 1_500, true),
+        TransitionSegment(1, "$planId:1", NativeTimerMode.LONG_BREAK, 0, s0End, s1End, 900, false),
       ),
       terminalState = TerminalPausedState(
         mode = NativeTimerMode.POMODORO,
-        cycleCount = 2,
+        cycleCount = 1,
         remainingSeconds = 1_500,
         stopReason = TransitionPlanStopReason.PLAN_EXHAUSTED,
       ),
@@ -152,6 +178,7 @@ class StageD5ServiceAndNotificationTest {
   @Test
   fun notificationMapperCoversAllModesNextLabelsAndChronometerFields() {
     val plan = threeSegmentPlan()
+    assertNull(plan.validate())
 
     val seg0 = OngoingNotificationMapper.fromPlan(plan, 0)
     assertNotNull(seg0)
@@ -173,13 +200,24 @@ class StageD5ServiceAndNotificationTest {
 
     val seg1 = OngoingNotificationMapper.fromPlan(plan, 1)!!
     assertEquals("Short Break", seg1.title)
-    assertEquals("Next: Long Break", seg1.contentText)
+    assertEquals("Next: Focus", seg1.contentText)
     assertEquals(plan.segments[1].endMs, seg1.whenMs)
 
     val seg2 = OngoingNotificationMapper.fromPlan(plan, 2)!!
-    assertEquals("Long Break", seg2.title)
-    assertEquals("Next: Focus (paused)", seg2.contentText)
+    assertEquals("Focus", seg2.title)
+    assertEquals("Next: Short Break (paused)", seg2.contentText)
     assertEquals(plan.segments[2].endMs, seg2.whenMs)
+
+    val longPlan = longBreakPlan()
+    assertNull(longPlan.validate())
+    val longSeg0 = OngoingNotificationMapper.fromPlan(longPlan, 0)!!
+    assertEquals("Focus", longSeg0.title)
+    assertEquals("Next: Long Break", longSeg0.contentText)
+    assertEquals(longPlan.segments[0].endMs, longSeg0.whenMs)
+    val longSeg1 = OngoingNotificationMapper.fromPlan(longPlan, 1)!!
+    assertEquals("Long Break", longSeg1.title)
+    assertEquals("Next: Focus (paused)", longSeg1.contentText)
+    assertEquals(longPlan.segments[1].endMs, longSeg1.whenMs)
 
     assertNull(OngoingNotificationMapper.fromPlan(plan, -1))
     assertNull(OngoingNotificationMapper.fromPlan(plan, 3))
@@ -214,9 +252,19 @@ class StageD5ServiceAndNotificationTest {
     assertNotNull(NotificationActionRouter.validate(NotificationAction.SKIP, "plan-1", 3L, 0))
     assertNotNull(NotificationActionRouter.validate(NotificationAction.DISMISS_ALARM, "plan-1", 3L, 0))
 
-    // Malformed payloads are rejected.
+    // Malformed payloads are rejected per validateId / plan bounds contracts.
     assertNull(NotificationActionRouter.validate(NotificationAction.PAUSE, "", 1L, 0))
-    assertNull(NotificationActionRouter.validate(NotificationAction.PAUSE, "bad id!", 1L, 0))
+    assertNull(NotificationActionRouter.validate(NotificationAction.PAUSE, "   ", 1L, 0))
+    assertNull(NotificationActionRouter.validate(NotificationAction.PAUSE, " plan-1", 1L, 0))
+    assertNull(NotificationActionRouter.validate(NotificationAction.PAUSE, "plan-1 ", 1L, 0))
+    assertNull(
+      NotificationActionRouter.validate(
+        NotificationAction.PAUSE,
+        "a".repeat(InstalledPlanConstants.MAX_ID_LENGTH + 1),
+        1L,
+        0,
+      ),
+    )
     assertNull(NotificationActionRouter.validate(NotificationAction.PAUSE, "plan-1", -1L, 0))
     assertNull(NotificationActionRouter.validate(NotificationAction.PAUSE, "plan-1", 1L, -1))
     assertNull(
@@ -252,14 +300,14 @@ class StageD5ServiceAndNotificationTest {
       val adv1 = harness.coordinator.handleBoundary(triggerFor(p2, 0), p2.segments[0].endMs)
       assertEquals(BoundaryHandlingOutcome.ADVANCED, adv1.outcome)
       assertEquals("Short Break", harness.service.activeContent?.title)
-      assertEquals("Next: Long Break", harness.service.activeContent?.contentText)
+      assertEquals("Next: Focus", harness.service.activeContent?.contentText)
       assertEquals(p2.segments[1].endMs, harness.service.activeContent?.whenMs)
 
-      // Advancing segment 1 -> 2 updates ongoing notification to Long Break (paused terminal).
+      // Advancing segment 1 -> 2 updates ongoing notification to Focus (paused Short Break terminal).
       val adv2 = harness.coordinator.handleBoundary(triggerFor(p2, 1), p2.segments[1].endMs)
       assertEquals(BoundaryHandlingOutcome.ADVANCED, adv2.outcome)
-      assertEquals("Long Break", harness.service.activeContent?.title)
-      assertEquals("Next: Focus (paused)", harness.service.activeContent?.contentText)
+      assertEquals("Focus", harness.service.activeContent?.title)
+      assertEquals("Next: Short Break (paused)", harness.service.activeContent?.contentText)
 
       // Exhausting final segment stops FGS and removes ID 2001.
       val exhausted = harness.coordinator.handleBoundary(triggerFor(p2, 2), p2.segments[2].endMs)

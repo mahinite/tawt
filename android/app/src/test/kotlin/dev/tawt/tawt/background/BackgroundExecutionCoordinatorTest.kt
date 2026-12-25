@@ -10,6 +10,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -117,7 +118,7 @@ class BackgroundExecutionCoordinatorTest {
 
       assertTrue(barrierEntered.await(5, TimeUnit.SECONDS))
 
-      val appendFuture = pool.submit {
+      val appendFuture = pool.submit(Callable<NativeEventRecord> {
         val rec = coordinator.appendEvent(
           EventAppendRequest(
             eventId = "plan-gen-1:1:0:boundaryReached",
@@ -136,7 +137,7 @@ class BackgroundExecutionCoordinatorTest {
           appendFinishedWhileBarrierHeld.set(true)
         }
         rec
-      }
+      })
 
       // Give append thread time to contend on the fair ReentrantLock.
       Thread.sleep(150L)
