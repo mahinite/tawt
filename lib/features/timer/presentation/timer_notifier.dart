@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -71,7 +72,12 @@ class TimerNotifier extends Notifier<TimerState> {
       coordinator.removeStateListener(_onAggregateSynced);
       _engine.dispose();
     });
-    return AppStateCoordinator.timerStateFromRecord(recovery.state.timer);
+    final initialTimer =
+        AppStateCoordinator.timerStateFromRecord(recovery.state.timer);
+    if (!initialTimer.running) {
+      unawaited(ref.read(notificationServiceProvider).cancelScheduled());
+    }
+    return initialTimer;
   }
 
   void _onAggregateSynced(

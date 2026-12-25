@@ -28,22 +28,20 @@ class _TawtAppState extends ConsumerState<TawtApp> {
   void initState() {
     super.initState();
     _lifecycleListener = AppLifecycleListener(
-      onResume: () {
-        ref.read(timerProvider.notifier).reconcileWithClock();
-        unawaited(
-          ref.read(appStateCoordinatorProvider).reconcileNativeEvents(
-                getSettings: () => ref.read(settingsProvider),
-              ),
-        );
-      },
-      onShow: () {
-        ref.read(timerProvider.notifier).reconcileWithClock();
-        unawaited(
-          ref.read(appStateCoordinatorProvider).reconcileNativeEvents(
-                getSettings: () => ref.read(settingsProvider),
-              ),
-        );
-      },
+      onResume: _handleAppForegrounded,
+      onShow: _handleAppForegrounded,
+    );
+  }
+
+  void _handleAppForegrounded() {
+    ref.read(timerProvider.notifier).reconcileWithClock();
+    if (!ref.read(timerProvider).running) {
+      unawaited(ref.read(notificationServiceProvider).cancelScheduled());
+    }
+    unawaited(
+      ref.read(appStateCoordinatorProvider).reconcileNativeEvents(
+            getSettings: () => ref.read(settingsProvider),
+          ),
     );
   }
 

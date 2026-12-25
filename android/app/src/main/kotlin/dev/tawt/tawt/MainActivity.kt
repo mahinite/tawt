@@ -6,9 +6,12 @@ import android.os.Bundle
 import android.view.View
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import dev.tawt.tawt.background.AndroidLegacyNotificationCleanup
+import dev.tawt.tawt.background.BackgroundControlConstants
 import dev.tawt.tawt.background.BackgroundEventsChannelHandler
 import dev.tawt.tawt.background.BackgroundExecutionCoordinator
 import dev.tawt.tawt.background.JournalConstants
+import dev.tawt.tawt.background.LegacyNotificationChannelHandler
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -16,6 +19,8 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
   private var backgroundEventsChannel: MethodChannel? = null
   private var backgroundEventsHandler: BackgroundEventsChannelHandler? = null
+  private var backgroundControlChannel: MethodChannel? = null
+  private var backgroundControlHandler: LegacyNotificationChannelHandler? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -25,18 +30,32 @@ class MainActivity : FlutterActivity() {
   override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
     super.configureFlutterEngine(flutterEngine)
     detachBackgroundEventsChannel()
+    detachBackgroundControlChannel()
+
     val coordinator = BackgroundExecutionCoordinator.getInstance(applicationContext)
-    val handler = BackgroundEventsChannelHandler(coordinator)
-    val channel = MethodChannel(
+    val eventsHandler = BackgroundEventsChannelHandler(coordinator)
+    val eventsChannel = MethodChannel(
       flutterEngine.dartExecutor.binaryMessenger,
       JournalConstants.CHANNEL_NAME,
     )
-    channel.setMethodCallHandler(handler)
-    backgroundEventsChannel = channel
-    backgroundEventsHandler = handler
+    eventsChannel.setMethodCallHandler(eventsHandler)
+    backgroundEventsChannel = eventsChannel
+    backgroundEventsHandler = eventsHandler
+
+    val controlHandler = LegacyNotificationChannelHandler(
+      AndroidLegacyNotificationCleanup(applicationContext),
+    )
+    val controlChannel = MethodChannel(
+      flutterEngine.dartExecutor.binaryMessenger,
+      BackgroundControlConstants.CHANNEL_NAME,
+    )
+    controlChannel.setMethodCallHandler(controlHandler)
+    backgroundControlChannel = controlChannel
+    backgroundControlHandler = controlHandler
   }
 
   override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+    detachBackgroundControlChannel()
     detachBackgroundEventsChannel()
     super.cleanUpFlutterEngine(flutterEngine)
   }
@@ -46,6 +65,13 @@ class MainActivity : FlutterActivity() {
     backgroundEventsChannel = null
     backgroundEventsHandler?.dispose()
     backgroundEventsHandler = null
+  }
+
+  private fun detachBackgroundControlChannel() {
+    backgroundControlChannel?.setMethodCallHandler(null)
+    backgroundControlChannel = null
+    backgroundControlHandler?.dispose()
+    backgroundControlHandler = null
   }
 
   private fun setupEdgeToEdge() {

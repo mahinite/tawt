@@ -1755,7 +1755,10 @@ void main() {
       );
 
       expect(notifications.scheduleCount, 1);
-      expect(notifications.cancelCount, 0);
+      // buildRunningContainer hydrates a paused pomodoro before calling start(),
+      // so Stage D2 queues one cold-start cleanup during initial build.
+      final cancelsBeforeReplay = notifications.cancelCount;
+      expect(cancelsBeforeReplay, 1);
 
       // External replay pause.
       mockChannel((call) async {
@@ -1788,7 +1791,7 @@ void main() {
       await _flushAsync();
 
       expect(container.read(timerProvider).running, isFalse);
-      expect(notifications.cancelCount, 1);
+      expect(notifications.cancelCount, cancelsBeforeReplay + 1);
 
       // Reset back to a full pomodoro, start again, and perform a local pause:
       // cancelScheduled should fire once for reset and once for local pause.
