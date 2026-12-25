@@ -1,12 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' hide SystemSoundType;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tawt/core/theme/tawt_theme.dart';
 import 'package:tawt/features/settings/data/settings_repository.dart';
 import 'package:tawt/features/settings/domain/settings.dart';
 import 'package:tawt/features/settings/presentation/settings_notifier.dart';
+import 'package:tawt/features/settings/presentation/settings_page.dart';
+import 'package:tawt/shared/background/background_control_client.dart';
 import 'package:tawt/shared/providers/app_providers.dart';
 import 'package:tawt/shared/services/clock.dart';
 
@@ -581,5 +587,157 @@ void main() {
       expect(finalOnDisk.containsKey('autoStartBreak'), isFalse);
       expect(finalOnDisk.containsKey('autoStartPomodoro'), isFalse);
     });
+  });
+
+  group('SettingsPage Android sound selection persistence (Stage D6)', () {
+    const channel = MethodChannel(BackgroundControlClient.channelName);
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    testWidgets(
+      'persists custom (>5s), silent, and default selections, preserves on cancel, and ignores duplicate taps',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        try {
+          SharedPreferences.setMockInitialValues({});
+          final prefs = await SharedPreferences.getInstance();
+          final pendingCalls = <Completer<Object?>>[];
+          final callTypes = <String>[];
+          var nextResponse = <String, Object?>{};
+
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, (call) async {
+            expect(call.method, 'pickSystemSound');
+            final args = call.arguments as Map<Object?, Object?>;
+            callTypes.add(args['type'] as String);
+            if (nextResponse['mode'] == 'delayed') {
+              final c = Completer<Object?>();
+              pendingCalls.add(c);
+              return c.future;
+            }
+            if (nextResponse['mode'] == 'cancel') {
+              throw PlatformException(
+                code: 'SOUND_PICKER_CANCELLED',
+                message: 'Cancelled',
+                details: const <String, Object?>{
+                  'errorCode': 'SOUND_PICKER_CANCELLED',
+                },
+              );
+            }
+            return nextResponse['payload'];
+          });
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                sharedPreferencesProvider.overrideWithValue(prefs),
+                clockProvider.overrideWithValue(
+                  _FixedClock(DateTime.utc(2026, 1, 1, 12)),
+                ),
+              ],
+              child: MaterialApp(
+                theme: TawtTheme.dark(),
+                home: const SettingsPage(),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final container = ProviderScope.containerOf(
+            tester.element(find.byType(SettingsPage)),
+            listen: false,
+          );
+
+          // 1. User spends >5s picking a custom notification sound; double tap sends only 1 call.
+          nextResponse = <String, Object?>{'mode': 'delayed'};
+          final notifRow = find.text('Notification sound');
+          await tester.ensureVisible(notifRow);
+          await tester.tap(notifRow);
+          await tester.pump();
+          await tester.tap(notifRow);
+          await tester.pump(const Duration(seconds: 7));
+          expect(callTypes, <String>['notification']);
+
+          pendingCalls.single.complete(<Object?, Object?>{
+            'type': 'notification',
+            'uri': 'content://media/internal/audio/media/42',
+          });
+          await tester.pumpAndSettle();
+          await (container.read(settingsRepositoryProvider)
+                  as SharedPrefsSettingsRepository)
+              .pendingWrites;
+
+          expect(
+            container.read(settingsProvider).notificationSoundUri,
+            'content://media/internal/audio/media/42',
+          );
+          expect(find.text('Custom'), findsOneWidget);
+          expect(find.text('Sound picker unavailable'), findsNothing);
+
+          // 2. Cancelling preserves the previously saved custom notification sound.
+          nextResponse = <String, Object?>{'mode': 'cancel'};
+          await tester.tap(notifRow);
+          await tester.pumpAndSettle();
+          expect(
+            container.read(settingsProvider).notificationSoundUri,
+            'content://media/internal/audio/media/42',
+          );
+          expect(find.text('Sound picker unavailable'), findsNothing);
+
+          // 3. Selecting Silent persists 'silent' for alarm sound.
+          nextResponse = <String, Object?>{
+            'mode': 'immediate',
+            'payload': <Object?, Object?>{
+              'type': 'alarm',
+              'uri': BackgroundControlConstants.silentSoundUri,
+            },
+          };
+          final alarmRow = find.text('Alarm sound');
+          await tester.ensureVisible(alarmRow);
+          await tester.tap(alarmRow);
+          await tester.pumpAndSettle();
+          await (container.read(settingsRepositoryProvider)
+                  as SharedPrefsSettingsRepository)
+              .pendingWrites;
+
+          expect(
+            container.read(settingsProvider).alarmSoundUri,
+            BackgroundControlConstants.silentSoundUri,
+          );
+          expect(find.text('Silent'), findsOneWidget);
+
+          // 4. Selecting Default clears notification sound back to null and persists.
+          nextResponse = <String, Object?>{
+            'mode': 'immediate',
+            'payload': <Object?, Object?>{
+              'type': 'notification',
+              'uri': null,
+            },
+          };
+          await tester.ensureVisible(notifRow);
+          await tester.tap(notifRow);
+          await tester.pumpAndSettle();
+          await (container.read(settingsRepositoryProvider)
+                  as SharedPrefsSettingsRepository)
+              .pendingWrites;
+
+          expect(container.read(settingsProvider).notificationSoundUri, isNull);
+          final saved = jsonDecode(
+            prefs.getString(SharedPrefsSettingsRepository.storageKey)!,
+          ) as Map<String, dynamic>;
+          expect(saved['notificationSoundUri'], isNull);
+          expect(
+            saved['alarmSoundUri'],
+            BackgroundControlConstants.silentSoundUri,
+          );
+          expect(find.text('Default'), findsOneWidget);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      },
+    );
   });
 }

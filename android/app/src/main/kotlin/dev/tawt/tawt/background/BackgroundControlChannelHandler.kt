@@ -21,6 +21,7 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Approved method names exposed on `dev.tawt.tawt/background_control/v1` (Stage D2 + D3). */
 object BackgroundControlChannelMethods {
@@ -184,7 +185,11 @@ class BackgroundControlChannelDispatcher(
 
         BackgroundControlChannelMethods.PICK_SYSTEM_SOUND -> {
           val soundType = requireSoundType(arguments)
+          val replied = AtomicBoolean(false)
           platformBridge.pickSystemSoundAsync(soundType) { selectedUri, error ->
+            if (!replied.compareAndSet(false, true)) {
+              return@pickSystemSoundAsync
+            }
             if (error != null) {
               val details = LinkedHashMap<String, Any?>()
               details["errorCode"] = error.errorCode.code

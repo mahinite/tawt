@@ -177,19 +177,23 @@ private class D6FakeServiceController : TimerServiceController {
 
 private class D6RecordingReply : ChannelReply {
   var succeeded: Boolean = false
+  var successCount: Int = 0
   var successValue: Any? = null
   var errored: Boolean = false
+  var errorCount: Int = 0
   var errorCode: String? = null
   var errorDetails: Map<String, Any?>? = null
   var notImplementedCalled: Boolean = false
 
   override fun success(result: Any?) {
     succeeded = true
+    successCount++
     successValue = result
   }
 
   override fun error(code: String, message: String, details: Map<String, Any?>?) {
     errored = true
+    errorCount++
     errorCode = code
     errorDetails = details
   }
@@ -433,6 +437,18 @@ class StageD6AudioAndSoundTest {
       dispatcher.dispatch("pickSystemSound", mapOf("type" to "ringtone"), invalidReply)
       assertTrue(invalidReply.errored)
       assertEquals("INVALID_ARGUMENT", invalidReply.errorCode)
+
+      // Duplicate native callback invocations complete the Flutter reply exactly once.
+      bridge.handler = { _, onComplete ->
+        onComplete("content://media/notif/first", null)
+        onComplete("content://media/notif/second", null)
+        onComplete(null, InstalledPlanException(PlanErrorCode.SOUND_PICKER_CANCELLED, "Late cancel"))
+      }
+      val singleReply = D6RecordingReply()
+      dispatcher.dispatch("pickSystemSound", mapOf("type" to "notification"), singleReply)
+      assertEquals(1, singleReply.successCount)
+      assertEquals(0, singleReply.errorCount)
+      assertEquals(mapOf("type" to "notification", "uri" to "content://media/notif/first"), singleReply.successValue)
     } finally {
       dir.deleteRecursively()
     }

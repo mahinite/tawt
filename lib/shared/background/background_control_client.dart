@@ -587,6 +587,7 @@ final class BackgroundControlClient {
 
   final MethodChannel _channel;
   final Duration timeout;
+  bool _isSoundPickerInFlight = false;
 
   /// Validates [plan] locally, serializes it to JSON, and invokes `installPlan`.
   Future<InstallPlanResult> installPlan(TransitionPlan plan) async {
@@ -682,13 +683,30 @@ final class BackgroundControlClient {
   /// `notification` or `alarm`). Returns `{"type": ..., "uri": ...}` where
   /// `null` URI means system default and [BackgroundControlConstants.silentSoundUri]
   /// means Silent. Throws [BackgroundControlErrorCode.soundPickerCancelled] when
-  /// the user cancels without changing the saved selection.
+  /// the user cancels without changing the saved selection, and
+  /// [BackgroundControlErrorCode.soundPickerBusy] if a picker request is
+  /// already open.
+  ///
+  /// Uses [_invokeInteractive] so user-driven selection is not cut off by the
+  /// short [timeout] used for ordinary background-control calls.
   Future<PickSystemSoundResult> pickSystemSound(SystemSoundType type) async {
-    final raw = await _invoke(
-      methodPickSystemSound,
-      <String, Object>{'type': type.id},
-    );
-    return PickSystemSoundResult.parseChannelMap(raw);
+    if (_isSoundPickerInFlight) {
+      throw BackgroundControlException(
+        errorCode: BackgroundControlErrorCode.soundPickerBusy,
+        rawCode: BackgroundControlErrorCode.soundPickerBusy.code,
+        message: 'A system sound picker is already open',
+      );
+    }
+    _isSoundPickerInFlight = true;
+    try {
+      final raw = await _invokeInteractive(
+        methodPickSystemSound,
+        <String, Object>{'type': type.id},
+      );
+      return PickSystemSoundResult.parseChannelMap(raw);
+    } finally {
+      _isSoundPickerInFlight = false;
+    }
   }
 
   Future<Object?> _invoke(String method, [Object? arguments]) async {
@@ -704,25 +722,43 @@ final class BackgroundControlClient {
             '${timeout.inMilliseconds}ms',
         cause: e,
       );
-    } on MissingPluginException catch (e) {
-      throw BackgroundControlException(
+    } catch (e) {
+      throw _mapChannelError(method, e);
+    }
+  }
+
+  Future<Object?> _invokeInteractive(
+    String method, [
+    Object? arguments,
+  ]) async {
+    try {
+      return await _channel.invokeMethod<Object?>(method, arguments);
+    } catch (e) {
+      throw _mapChannelError(method, e);
+    }
+  }
+
+  BackgroundControlException _mapChannelError(String method, Object e) {
+    if (e is MissingPluginException) {
+      return BackgroundControlException(
         errorCode: BackgroundControlErrorCode.channelUnavailable,
         rawCode: BackgroundControlErrorCode.channelUnavailable.code,
         message: e.message ?? 'Background control channel is unavailable',
         cause: e,
       );
-    } on PlatformException catch (e) {
-      throw _mapPlatformException(e);
-    } on BackgroundControlException {
-      rethrow;
-    } catch (e) {
-      throw BackgroundControlException(
-        errorCode: BackgroundControlErrorCode.malformedResponse,
-        rawCode: BackgroundControlErrorCode.malformedResponse.code,
-        message: 'Unexpected channel failure for $method',
-        cause: e,
-      );
     }
+    if (e is PlatformException) {
+      return _mapPlatformException(e);
+    }
+    if (e is BackgroundControlException) {
+      return e;
+    }
+    return BackgroundControlException(
+      errorCode: BackgroundControlErrorCode.malformedResponse,
+      rawCode: BackgroundControlErrorCode.malformedResponse.code,
+      message: 'Unexpected channel failure for $method',
+      cause: e,
+    );
   }
 
   BackgroundControlException _mapPlatformException(PlatformException e) {

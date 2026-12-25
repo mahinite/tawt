@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart' hide SystemSoundType;
@@ -407,5 +408,101 @@ void main() {
         );
       }
     });
+
+    testWidgets(
+      'waits past the default 5-second timeout for interactive sound selection',
+      (tester) async {
+        final defaultClient = BackgroundControlClient(channel: channel);
+        expect(defaultClient.timeout, const Duration(seconds: 5));
+
+        final pickerCompleter = Completer<Object?>();
+        setMockHandler((call) {
+          expect(call.method, 'pickSystemSound');
+          return pickerCompleter.future;
+        });
+
+        final future = defaultClient.pickSystemSound(SystemSoundType.alarm);
+        await tester.pump(const Duration(seconds: 12));
+        expect(pickerCompleter.isCompleted, isFalse);
+
+        pickerCompleter.complete(<Object?, Object?>{
+          'type': 'alarm',
+          'uri': 'content://media/internal/audio/media/99',
+        });
+        await tester.pump();
+        final result = await future;
+        expect(result.type, SystemSoundType.alarm);
+        expect(result.uri, 'content://media/internal/audio/media/99');
+        expect(recordedCalls, hasLength(1));
+      },
+    );
+
+    test('rejects concurrent duplicate picker requests and recovers after completion', () async {
+      final firstCompleter = Completer<Object?>();
+      var invocationCount = 0;
+      setMockHandler((call) {
+        invocationCount++;
+        if (invocationCount == 1) {
+          return firstCompleter.future;
+        }
+        return Future<Object?>.value(<Object?, Object?>{
+          'type': 'alarm',
+          'uri': null,
+        });
+      });
+
+      final firstFuture = client.pickSystemSound(SystemSoundType.notification);
+      await expectLater(
+        () => client.pickSystemSound(SystemSoundType.alarm),
+        throwsA(
+          isA<BackgroundControlException>().having(
+            (e) => e.errorCode,
+            'errorCode',
+            BackgroundControlErrorCode.soundPickerBusy,
+          ),
+        ),
+      );
+      expect(invocationCount, 1);
+
+      firstCompleter.complete(<Object?, Object?>{
+        'type': 'notification',
+        'uri': 'content://media/internal/audio/media/7',
+      });
+      final firstResult = await firstFuture;
+      expect(firstResult.type, SystemSoundType.notification);
+      expect(firstResult.uri, 'content://media/internal/audio/media/7');
+
+      final secondResult = await client.pickSystemSound(SystemSoundType.alarm);
+      expect(secondResult.type, SystemSoundType.alarm);
+      expect(secondResult.uri, isNull);
+      expect(invocationCount, 2);
+    });
+
+    testWidgets(
+      'ordinary control calls still enforce the default 5-second timeout',
+      (tester) async {
+        final defaultClient = BackgroundControlClient(channel: channel);
+        final statusCompleter = Completer<Object?>();
+        setMockHandler((call) {
+          expect(call.method, 'getBackgroundStatus');
+          return statusCompleter.future;
+        });
+
+        final future = defaultClient.getBackgroundStatus();
+        final expectation = expectLater(
+          future,
+          throwsA(
+            isA<BackgroundControlException>().having(
+              (e) => e.errorCode,
+              'errorCode',
+              BackgroundControlErrorCode.timeout,
+            ),
+          ),
+        );
+        await tester.pump(const Duration(seconds: 5));
+        await expectation;
+        statusCompleter.complete(null);
+      },
+    );
   });
 }
