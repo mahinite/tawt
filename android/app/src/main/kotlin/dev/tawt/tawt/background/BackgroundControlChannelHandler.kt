@@ -7,6 +7,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -86,14 +87,31 @@ interface BackgroundControlPlatformBridge {
   fun requestNotificationPermission(): NotificationPermissionResult
 
   /**
-   * System sound picker hook. Stage D6 wires `RingtoneManager.ACTION_RINGTONE_PICKER`
-   * in `MainActivity`; Stage D3 validates arguments and reports [PlanErrorCode.SOUND_PICKER_UNAVAILABLE].
+   * Synchronous fallback hook preserved for existing JVM unit tests.
+   * Production Android overrides [pickSystemSoundAsync].
    */
   fun pickSystemSound(type: SystemSoundType): String? {
     throw InstalledPlanException(
       PlanErrorCode.SOUND_PICKER_UNAVAILABLE,
-      "System sound picker is not yet implemented in Stage D3 (scheduled for Stage D6)",
+      "System sound picker is unavailable in this environment",
     )
+  }
+
+  /**
+   * Asynchronous system sound picker bridge (Stage D6).
+   * Preserves the existing `{"type": ..., "uri": ...}` success payload and reports
+   * cancellation via [PlanErrorCode.SOUND_PICKER_CANCELLED] and duplicate open
+   * requests via [PlanErrorCode.SOUND_PICKER_BUSY].
+   */
+  fun pickSystemSoundAsync(
+    type: SystemSoundType,
+    onComplete: (resultUri: String?, error: InstalledPlanException?) -> Unit,
+  ) {
+    try {
+      onComplete(pickSystemSound(type), null)
+    } catch (e: InstalledPlanException) {
+      onComplete(null, e)
+    }
   }
 }
 
@@ -166,13 +184,25 @@ class BackgroundControlChannelDispatcher(
 
         BackgroundControlChannelMethods.PICK_SYSTEM_SOUND -> {
           val soundType = requireSoundType(arguments)
-          val selectedUri = platformBridge.pickSystemSound(soundType)
-          reply.success(
-            mapOf(
-              "type" to soundType.id,
-              "uri" to selectedUri,
-            ),
-          )
+          platformBridge.pickSystemSoundAsync(soundType) { selectedUri, error ->
+            if (error != null) {
+              val details = LinkedHashMap<String, Any?>()
+              details["errorCode"] = error.errorCode.code
+              error.health?.let { details["health"] = it.id }
+              reply.error(
+                code = error.errorCode.code,
+                message = error.message,
+                details = details,
+              )
+            } else {
+              reply.success(
+                mapOf(
+                  "type" to soundType.id,
+                  "uri" to selectedUri,
+                ),
+              )
+            }
+          }
         }
 
         else -> reply.notImplemented()
@@ -365,13 +395,41 @@ class AndroidBackgroundControlPlatformBridge(
   context: Context,
   activity: Activity? = null,
   private val mainHandler: Handler = Handler(Looper.getMainLooper()),
+  private val soundPreferences: SoundPreferencesStore = AndroidSoundPreferencesStore(context),
+  private val notificationGateway: TimerNotificationGateway? = AndroidTimerNotificationManager(context),
 ) : BackgroundControlPlatformBridge {
   private val appContext: Context = context.applicationContext
   private var activityRef: WeakReference<Activity>? = activity?.let { WeakReference(it) }
+  private val pickerLock = Any()
+  private var pendingSoundCallback: ((String?, InstalledPlanException?) -> Unit)? = null
+  private var pendingSoundType: SystemSoundType? = null
+
+  fun getPendingPickerType(): SystemSoundType? = synchronized(pickerLock) { pendingSoundType }
+
+  fun restorePendingPickerType(type: SystemSoundType?) {
+    synchronized(pickerLock) {
+      if (pendingSoundType == null) {
+        pendingSoundType = type
+      }
+    }
+  }
 
   fun clearActivity() {
     activityRef?.clear()
     activityRef = null
+    val orphanCallback: ((String?, InstalledPlanException?) -> Unit)?
+    synchronized(pickerLock) {
+      orphanCallback = pendingSoundCallback
+      pendingSoundCallback = null
+      pendingSoundType = null
+    }
+    orphanCallback?.invoke(
+      null,
+      InstalledPlanException(
+        PlanErrorCode.SOUND_PICKER_UNAVAILABLE,
+        "Activity detached before sound picker completed",
+      ),
+    )
   }
 
   override fun getCapabilities(): PlatformBackgroundCapabilities {
@@ -480,8 +538,215 @@ class AndroidBackgroundControlPlatformBridge(
     )
   }
 
+  override fun pickSystemSoundAsync(
+    type: SystemSoundType,
+    onComplete: (resultUri: String?, error: InstalledPlanException?) -> Unit,
+  ) {
+    val activity = activityRef?.get()
+    if (activity == null || activity.isFinishing || activity.isDestroyed) {
+      onComplete(
+        null,
+        InstalledPlanException(
+          PlanErrorCode.SOUND_PICKER_UNAVAILABLE,
+          "Activity is unavailable to launch the system sound picker",
+        ),
+      )
+      return
+    }
+
+    synchronized(pickerLock) {
+      if (pendingSoundCallback != null) {
+        onComplete(
+          null,
+          InstalledPlanException(
+            PlanErrorCode.SOUND_PICKER_BUSY,
+            "A system sound picker is already open",
+          ),
+        )
+        return
+      }
+      pendingSoundCallback = onComplete
+      pendingSoundType = type
+    }
+
+    val ringtoneType = when (type) {
+      SystemSoundType.NOTIFICATION -> RingtoneManager.TYPE_NOTIFICATION
+      SystemSoundType.ALARM -> RingtoneManager.TYPE_ALARM
+    }
+    val defaultUri = try {
+      RingtoneManager.getDefaultUri(ringtoneType)
+    } catch (_: Exception) {
+      null
+    }
+    val existingStored = when (type) {
+      SystemSoundType.NOTIFICATION -> soundPreferences.getNotificationSoundUri()
+      SystemSoundType.ALARM -> soundPreferences.getAlarmSoundUri()
+    }
+    val existingUri = when (existingStored) {
+      SystemSoundConstants.SILENT_URI -> null
+      null -> defaultUri
+      else -> try {
+        Uri.parse(existingStored)
+      } catch (_: Exception) {
+        defaultUri
+      }
+    }
+
+    val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+      putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, ringtoneType)
+      putExtra(
+        RingtoneManager.EXTRA_RINGTONE_TITLE,
+        if (type == SystemSoundType.ALARM) "Alarm Sound" else "Notification Sound",
+      )
+      putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+      putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
+      if (defaultUri != null) {
+        putExtra(RingtoneManager.EXTRA_RINGTONE_DEFAULT_URI, defaultUri)
+      }
+      putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, existingUri)
+    }
+
+    mainHandler.post {
+      val current = activityRef?.get()
+      if (current == null || current.isFinishing || current.isDestroyed) {
+        completePendingSoundPicker(
+          null,
+          InstalledPlanException(
+            PlanErrorCode.SOUND_PICKER_UNAVAILABLE,
+            "Activity became unavailable before launching the system sound picker",
+          ),
+        )
+        return@post
+      }
+      try {
+        current.startActivityForResult(intent, REQUEST_CODE_PICK_SOUND)
+      } catch (_: ActivityNotFoundException) {
+        completePendingSoundPicker(
+          null,
+          InstalledPlanException(
+            PlanErrorCode.SOUND_PICKER_UNAVAILABLE,
+            "No system sound picker is available on this device",
+          ),
+        )
+      } catch (_: SecurityException) {
+        completePendingSoundPicker(
+          null,
+          InstalledPlanException(
+            PlanErrorCode.SOUND_PICKER_UNAVAILABLE,
+            "System sound picker launch was denied",
+          ),
+        )
+      } catch (_: Exception) {
+        completePendingSoundPicker(
+          null,
+          InstalledPlanException(
+            PlanErrorCode.SOUND_PICKER_UNAVAILABLE,
+            "Failed to open system sound picker",
+          ),
+        )
+      }
+    }
+  }
+
+  /**
+   * Handles the result delivered to `MainActivity.onActivityResult`.
+   * Returns `true` if the request code belonged to Stage D6's sound picker.
+   */
+  fun handleActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+    if (requestCode != REQUEST_CODE_PICK_SOUND) {
+      return false
+    }
+    val type: SystemSoundType?
+    val callback: ((String?, InstalledPlanException?) -> Unit)?
+    synchronized(pickerLock) {
+      type = pendingSoundType
+      callback = pendingSoundCallback
+      pendingSoundType = null
+      pendingSoundCallback = null
+    }
+    if (type == null || callback == null) {
+      // Activity recreated while picker was open; no live MethodChannel result remains.
+      return true
+    }
+
+    if (resultCode != Activity.RESULT_OK) {
+      // Preserve previously saved selection untouched on cancel.
+      callback.invoke(
+        null,
+        InstalledPlanException(
+          PlanErrorCode.SOUND_PICKER_CANCELLED,
+          "System sound picker was cancelled",
+        ),
+      )
+      return true
+    }
+
+    val pickedUri = extractPickedUri(data)
+    val ringtoneType = when (type) {
+      SystemSoundType.NOTIFICATION -> RingtoneManager.TYPE_NOTIFICATION
+      SystemSoundType.ALARM -> RingtoneManager.TYPE_ALARM
+    }
+    val defaultUri = try {
+      RingtoneManager.getDefaultUri(ringtoneType)
+    } catch (_: Exception) {
+      null
+    }
+    val resolvedUri = resolvePickedSoundUri(pickedUri?.toString(), defaultUri?.toString())
+    when (type) {
+      SystemSoundType.NOTIFICATION -> {
+        soundPreferences.setNotificationSoundUri(resolvedUri)
+        notificationGateway?.syncTransitionChannel(resolvedUri)
+      }
+      SystemSoundType.ALARM -> {
+        soundPreferences.setAlarmSoundUri(resolvedUri)
+      }
+    }
+    callback.invoke(resolvedUri, null)
+    return true
+  }
+
+  private fun completePendingSoundPicker(uri: String?, error: InstalledPlanException?) {
+    val callback: ((String?, InstalledPlanException?) -> Unit)?
+    synchronized(pickerLock) {
+      callback = pendingSoundCallback
+      pendingSoundCallback = null
+      pendingSoundType = null
+    }
+    callback?.invoke(uri, error)
+  }
+
+  private fun extractPickedUri(data: Intent?): Uri? {
+    if (data == null) return null
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+    }
+  }
+
   companion object {
     const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 4301
+    const val REQUEST_CODE_PICK_SOUND: Int = 4302
+
+    /**
+     * Pure-Kotlin mapping for `EXTRA_RINGTONE_PICKED_URI`:
+     * - `null` (user selected Silent with `SHOW_SILENT = true`) -> `"silent"`
+     * - matches system default URI -> `null` (system default)
+     * - any other URI -> verbatim URI string
+     */
+    internal fun resolvePickedSoundUri(
+      pickedUriString: String?,
+      defaultUriString: String?,
+    ): String? {
+      if (pickedUriString == null || pickedUriString.isBlank()) {
+        return SystemSoundConstants.SILENT_URI
+      }
+      if (defaultUriString != null && pickedUriString == defaultUriString) {
+        return null
+      }
+      return pickedUriString
+    }
   }
 }
 

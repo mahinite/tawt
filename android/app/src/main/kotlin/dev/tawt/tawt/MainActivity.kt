@@ -1,5 +1,6 @@
 package dev.tawt.tawt
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +14,7 @@ import dev.tawt.tawt.background.BackgroundControlConstants
 import dev.tawt.tawt.background.BackgroundEventsChannelHandler
 import dev.tawt.tawt.background.BackgroundExecutionCoordinator
 import dev.tawt.tawt.background.JournalConstants
+import dev.tawt.tawt.background.SystemSoundType
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -22,10 +24,32 @@ class MainActivity : FlutterActivity() {
   private var backgroundEventsHandler: BackgroundEventsChannelHandler? = null
   private var backgroundControlChannel: MethodChannel? = null
   private var backgroundControlHandler: BackgroundControlChannelHandler? = null
+  private var controlPlatformBridge: AndroidBackgroundControlPlatformBridge? = null
+  private var restoredPendingSoundType: SystemSoundType? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    restoredPendingSoundType = savedInstanceState
+      ?.getString(STATE_PENDING_SOUND_TYPE)
+      ?.let { SystemSoundType.tryFromId(it) }
     setupEdgeToEdge()
+  }
+
+  override fun onSaveInstanceState(outState: Bundle) {
+    super.onSaveInstanceState(outState)
+    val activeType = controlPlatformBridge?.getPendingPickerType() ?: restoredPendingSoundType
+    if (activeType != null) {
+      outState.putString(STATE_PENDING_SOUND_TYPE, activeType.id)
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    if (controlPlatformBridge?.handleActivityResult(requestCode, resultCode, data) == true) {
+      restoredPendingSoundType = null
+      return
+    }
+    super.onActivityResult(requestCode, resultCode, data)
   }
 
   override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -43,13 +67,18 @@ class MainActivity : FlutterActivity() {
     backgroundEventsChannel = eventsChannel
     backgroundEventsHandler = eventsHandler
 
+    val platformBridge = AndroidBackgroundControlPlatformBridge(
+      context = applicationContext,
+      activity = this,
+    ).apply {
+      restorePendingPickerType(restoredPendingSoundType)
+    }
+    controlPlatformBridge = platformBridge
+
     val controlHandler = BackgroundControlChannelHandler(
       coordinator = coordinator,
       legacyCleaner = AndroidLegacyNotificationCleanup(applicationContext),
-      platformBridge = AndroidBackgroundControlPlatformBridge(
-        context = applicationContext,
-        activity = this,
-      ),
+      platformBridge = platformBridge,
     )
     val controlChannel = MethodChannel(
       flutterEngine.dartExecutor.binaryMessenger,
@@ -78,6 +107,11 @@ class MainActivity : FlutterActivity() {
     backgroundControlChannel = null
     backgroundControlHandler?.dispose()
     backgroundControlHandler = null
+    controlPlatformBridge = null
+  }
+
+  private companion object {
+    const val STATE_PENDING_SOUND_TYPE = "tawt_pending_sound_picker_type"
   }
 
   private fun setupEdgeToEdge() {

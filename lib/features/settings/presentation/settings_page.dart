@@ -1,11 +1,13 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:flutter/services.dart' hide SystemSoundType;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/tawt_theme.dart';
 import '../../../core/theme/tokens.dart';
+import '../../../shared/background/background_control_client.dart';
 import 'settings_notifier.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
@@ -25,6 +27,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   final _shortBreakFocus = FocusNode();
   final _longBreakFocus = FocusNode();
   final _intervalFocus = FocusNode();
+  final BackgroundControlClient _controlClient = BackgroundControlClient();
+  SystemSoundType? _pickingSoundType;
 
   @override
   void initState() {
@@ -100,6 +104,51 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final uri = Uri.parse(AppConstants.feedbackUrl);
     if (await canLaunchUrl(uri)) {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  String _formatSoundValue(String? uri) {
+    if (uri == null || uri.trim().isEmpty) return 'Default';
+    if (uri == BackgroundControlConstants.silentSoundUri) return 'Silent';
+    return 'Custom';
+  }
+
+  Future<void> _pickSystemSound(SystemSoundType type) async {
+    if (_pickingSoundType != null) return;
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    setState(() => _pickingSoundType = type);
+    try {
+      final result = await _controlClient.pickSystemSound(type);
+      if (!mounted) return;
+      final notifier = ref.read(settingsProvider.notifier);
+      if (type == SystemSoundType.notification) {
+        notifier.updateSettings(
+          notificationSoundUri: result.uri,
+          clearNotificationSoundUri: result.uri == null,
+        );
+      } else {
+        notifier.updateSettings(
+          alarmSoundUri: result.uri,
+          clearAlarmSoundUri: result.uri == null,
+        );
+      }
+    } on BackgroundControlException catch (e) {
+      if (!mounted) return;
+      if (e.errorCode == BackgroundControlErrorCode.soundPickerCancelled ||
+          e.errorCode == BackgroundControlErrorCode.soundPickerBusy) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sound picker unavailable')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _pickingSoundType = null);
+      } else {
+        _pickingSoundType = null;
+      }
     }
   }
 
@@ -291,6 +340,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   colors: colors,
                   onChanged: (v) => notifier.updateSettings(soundEnabled: v),
                 ),
+                if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ...[
+                  const SizedBox(height: 8),
+                  _ValueRow(
+                    label: 'Notification sound',
+                    value: _formatSoundValue(settings.notificationSoundUri),
+                    colors: colors,
+                    onTap: () => _pickSystemSound(SystemSoundType.notification),
+                  ),
+                  const SizedBox(height: 8),
+                  _ValueRow(
+                    label: 'Alarm sound',
+                    value: _formatSoundValue(settings.alarmSoundUri),
+                    colors: colors,
+                    onTap: () => _pickSystemSound(SystemSoundType.alarm),
+                  ),
+                ],
 
                 const SizedBox(height: 20),
                 Divider(height: 1, thickness: 1, color: colors.borderSubtle),
@@ -545,6 +610,63 @@ class _ToggleRow extends StatelessWidget {
               ),
               const SizedBox(width: 12),
               _TawtCheckbox(checked: value, colors: colors),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ValueRow extends StatelessWidget {
+  const _ValueRow({
+    required this.label,
+    required this.value,
+    required this.colors,
+    required this.onTap,
+  });
+
+  final String label;
+  final String value;
+  final TawtColors colors;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: colors.surfaceSubtle,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: colors.border),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontFamily: 'Geist',
+                    fontSize: 14,
+                    color: colors.textSecondary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Text(
+                value,
+                style: TextStyle(
+                  fontFamily: 'Geist',
+                  fontSize: 13.5,
+                  color: colors.textMuted,
+                ),
+              ),
             ],
           ),
         ),

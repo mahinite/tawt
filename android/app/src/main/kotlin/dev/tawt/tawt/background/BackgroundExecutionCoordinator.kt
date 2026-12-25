@@ -13,7 +13,7 @@ import java.util.concurrent.locks.ReentrantLock
  * boundary handling, boot recovery, and D5 service/action coordination
  * cannot race with one another.
  *
- * Intentionally does NOT implement timer math, task accounting, or D6 audio.
+ * Intentionally does NOT implement timer math or task accounting.
  */
 class BackgroundExecutionCoordinator(
   private val store: NativeEventJournalStore,
@@ -21,11 +21,35 @@ class BackgroundExecutionCoordinator(
   private val alarmScheduler: PlanAlarmScheduler? = null,
   private val legacyCleaner: LegacyNotificationCleaner? = null,
   private val serviceController: TimerServiceController? = null,
+  private val audioController: AlarmAudioController? = null,
+  private val notificationGateway: TimerNotificationGateway? = null,
+  private val soundPreferences: SoundPreferencesStore? = null,
 ) {
   private val lock = ReentrantLock(true)
 
   @Volatile
   private var lastServiceStartError: TimerServiceStartResult.Failure? = null
+
+  init {
+    audioController?.setOnAlarmStoppedListener { reason, _, _, _ ->
+      when (reason) {
+        AlarmStopReason.SAFETY_TIMEOUT -> {
+          notificationGateway?.cancelAlarmAlert()
+          if (!hasActivePlanQuietly()) {
+            stopServiceAndClearError()
+          }
+          notificationGateway?.showQuietComplete(CompletionNotificationMapper.fromQuietComplete())
+        }
+        AlarmStopReason.USER_DISMISSED,
+        AlarmStopReason.INTERRUPTED -> {
+          notificationGateway?.cancelAlarmAlert()
+        }
+        AlarmStopReason.PLAYBACK_ERROR -> {
+          // Keep visual completion alert (ID 2003) visible when audio fails.
+        }
+      }
+    }
+  }
 
   /** Returns the most recent foreground-service start failure, or `null` if healthy/stopped. */
   fun getLastServiceStartError(): TimerServiceStartResult.Failure? = lastServiceStartError
@@ -168,6 +192,8 @@ class BackgroundExecutionCoordinator(
       }
     }
 
+    audioController?.stopForInterruption()
+    notificationGateway?.cancelAlarmAlert()
     startOrUpdateServiceForPlan(plan, 0)
 
     if (scheduler == null) {
@@ -194,6 +220,8 @@ class BackgroundExecutionCoordinator(
         planGeneration = previousSnapshot.plan.planGeneration,
         segmentIndex = previousSnapshot.currentSegmentIndex,
       )
+      audioController?.stopForInterruption()
+      notificationGateway?.cancelAlarmAlert()
       stopServiceAndClearError()
     }
     cancelResult
@@ -333,6 +361,7 @@ class BackgroundExecutionCoordinator(
     }
 
     val safeNowMs = maxOf(0L, nowMs)
+    var boundaryAlreadyRecorded = false
     val boundaryEventId = PlanAlarmConstants.buildDeterministicEventId(
       planId = plan.planId,
       planGeneration = plan.planGeneration,
@@ -358,6 +387,8 @@ class BackgroundExecutionCoordinator(
         JournalErrorCode.PLAN_ALREADY_EXHAUSTED -> {
           alarmScheduler?.cancelSegment(plan.planGeneration, segment.segmentIndex)
           tryDeactivateQuietly(activePlanStore, plan.planId, plan.planGeneration)
+          audioController?.stopForInterruption()
+          notificationGateway?.cancelAlarmAlert()
           stopServiceAndClearError()
           return@withLock BoundaryHandlingResult(
             outcome = BoundaryHandlingOutcome.IGNORED_DUPLICATE,
@@ -369,7 +400,8 @@ class BackgroundExecutionCoordinator(
         JournalErrorCode.DUPLICATE_EVENT,
         JournalErrorCode.DUPLICATE_EVENT_ID -> {
           // Crash-recovery path: boundaryReached was already committed before a previous
-          // process death; continue to finish advancing or exhausting the current segment.
+          // process death; continue to finish advancing or exhausting without replaying audio.
+          boundaryAlreadyRecorded = true
         }
         else -> {
           return@withLock BoundaryHandlingResult(
@@ -395,6 +427,7 @@ class BackgroundExecutionCoordinator(
         )
       }
       val nextSegment = plan.segments[nextIndex]
+      var transitionAlreadyRecorded = false
       val transitionEventId = PlanAlarmConstants.buildDeterministicEventId(
         planId = plan.planId,
         planGeneration = plan.planGeneration,
@@ -416,9 +449,11 @@ class BackgroundExecutionCoordinator(
           ),
         )
       } catch (e: NativeJournalException) {
-        if (e.errorCode != JournalErrorCode.DUPLICATE_EVENT &&
-          e.errorCode != JournalErrorCode.DUPLICATE_EVENT_ID
+        if (e.errorCode == JournalErrorCode.DUPLICATE_EVENT ||
+          e.errorCode == JournalErrorCode.DUPLICATE_EVENT_ID
         ) {
+          transitionAlreadyRecorded = true
+        } else {
           return@withLock BoundaryHandlingResult(
             outcome = BoundaryHandlingOutcome.FAILED_JOURNAL,
             planId = plan.planId,
@@ -447,7 +482,32 @@ class BackgroundExecutionCoordinator(
       }
 
       alarmScheduler?.cancelSegment(plan.planGeneration, segment.segmentIndex)
+      audioController?.stopForInterruption()
+      notificationGateway?.cancelAlarmAlert()
       startOrUpdateServiceForPlan(plan, nextIndex)
+      if (!boundaryAlreadyRecorded && !transitionAlreadyRecorded &&
+        (audioController?.tryClaimBoundaryAudioSlot(
+          plan.planId,
+          plan.planGeneration,
+          segment.segmentIndex,
+        ) ?: true)
+      ) {
+        val audioKind = CompletionAudioPolicy.classify(
+          plan = plan,
+          segmentIndex = segment.segmentIndex,
+          isLateRecovery = false,
+        )
+        if (audioKind == CompletionAudioKind.TRANSITION_ONCE) {
+          notificationGateway?.showTransitionAlert(
+            content = CompletionNotificationMapper.fromTransition(
+              completedMode = segment.mode,
+              nextMode = nextSegment.mode,
+              soundEnabled = plan.soundEnabled,
+            ),
+            soundUri = soundPreferences?.getNotificationSoundUri(),
+          )
+        }
+      }
 
       val scheduler = alarmScheduler
       if (scheduler == null) {
@@ -495,6 +555,7 @@ class BackgroundExecutionCoordinator(
       }
     }
 
+    var exhaustedAlreadyRecorded = false
     val exhaustedEventId = PlanAlarmConstants.buildDeterministicEventId(
       planId = plan.planId,
       planGeneration = plan.planGeneration,
@@ -516,9 +577,11 @@ class BackgroundExecutionCoordinator(
         ),
       )
     } catch (e: NativeJournalException) {
-      if (e.errorCode != JournalErrorCode.DUPLICATE_EVENT &&
-        e.errorCode != JournalErrorCode.DUPLICATE_EVENT_ID
+      if (e.errorCode == JournalErrorCode.DUPLICATE_EVENT ||
+        e.errorCode == JournalErrorCode.DUPLICATE_EVENT_ID
       ) {
+        exhaustedAlreadyRecorded = true
+      } else {
         return@withLock BoundaryHandlingResult(
           outcome = BoundaryHandlingOutcome.FAILED_JOURNAL,
           planId = plan.planId,
@@ -533,6 +596,8 @@ class BackgroundExecutionCoordinator(
     try {
       activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
     } catch (e: Exception) {
+      audioController?.stopForInterruption()
+      notificationGateway?.cancelAlarmAlert()
       stopServiceAndClearError()
       return@withLock BoundaryHandlingResult(
         outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
@@ -543,6 +608,47 @@ class BackgroundExecutionCoordinator(
       )
     }
     stopServiceAndClearError()
+
+    if (!boundaryAlreadyRecorded && !exhaustedAlreadyRecorded) {
+      when (
+        CompletionAudioPolicy.classify(
+          plan = plan,
+          segmentIndex = segment.segmentIndex,
+          isLateRecovery = false,
+        )
+      ) {
+        CompletionAudioKind.PERSISTENT_ALARM -> {
+          audioController?.startPersistentAlarm(
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            segmentIndex = segment.segmentIndex,
+            soundEnabled = plan.soundEnabled,
+          )
+          CompletionNotificationMapper.fromAlarmCompletion(plan, segment.segmentIndex)?.let {
+            notificationGateway?.showAlarmAlert(it)
+          }
+        }
+        CompletionAudioKind.COMPLETION_ONCE -> {
+          if (audioController?.tryClaimBoundaryAudioSlot(
+              plan.planId,
+              plan.planGeneration,
+              segment.segmentIndex,
+            ) ?: true
+          ) {
+            notificationGateway?.showTransitionAlert(
+              content = CompletionNotificationMapper.fromPlanExhausted(segment.mode, plan.soundEnabled),
+              soundUri = soundPreferences?.getNotificationSoundUri(),
+            )
+          }
+        }
+        CompletionAudioKind.NONE -> {
+          notificationGateway?.showQuietComplete(
+            CompletionNotificationMapper.fromPlanExhausted(segment.mode, false),
+          )
+        }
+        CompletionAudioKind.TRANSITION_ONCE -> Unit
+      }
+    }
 
     BoundaryHandlingResult(
       outcome = BoundaryHandlingOutcome.EXHAUSTED,
@@ -605,6 +711,8 @@ class BackgroundExecutionCoordinator(
     }
 
     if (!snapshot.active || snapshot.plan == null) {
+      audioController?.stopForInterruption()
+      notificationGateway?.cancelAlarmAlert()
       stopServiceAndClearError()
       return@withLock BootRecoveryResult(
         outcome = BootRecoveryOutcome.NO_ACTIVE_PLAN,
@@ -618,6 +726,8 @@ class BackgroundExecutionCoordinator(
     val hadElapsedBoundary = plan.segments[currentIndex].endMs <= safeNowMs
 
     alarmScheduler?.cancelSegment(plan.planGeneration, currentIndex)
+    audioController?.stopForInterruption()
+    notificationGateway?.cancelAlarmAlert()
     stopServiceAndClearError()
     try {
       activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
@@ -804,6 +914,8 @@ class BackgroundExecutionCoordinator(
    *   unowned interruption event.
    */
   fun handleTaskRemoved(nowMs: Long): TaskRemovedResult = withLock {
+    audioController?.stopForInterruption()
+    notificationGateway?.cancelAlarmAlert()
     val activePlanStore = planStore ?: run {
       stopServiceAndClearError()
       return@withLock TaskRemovedResult(
@@ -898,12 +1010,17 @@ class BackgroundExecutionCoordinator(
   /**
    * Handles a notification shade action delivered by [NotificationActionReceiver].
    *
-   * - `SKIP` (reserved) and `DISMISS_ALARM` (Stage D6) return `IGNORED_DEFERRED`
-   *   without mutating plans, alarms, service state, or the journal.
+   * - `SKIP` (reserved) returns `IGNORED_DEFERRED` without mutating plans, alarms,
+   *   service state, audio, or the journal.
+   * - `DISMISS_ALARM` (Stage D6) stops any matching active persistent alarm and
+   *   clears alarm notification ID `2003` without resuming, advancing, or mutating
+   *   the journal. Stale actions targeting a different alarm return
+   *   `IGNORED_STALE_PLAN` with zero side effects.
    * - `PAUSE` and `STOP` both share the conservative non-resetting, non-skipping
-   *   paused contract: cancel alarm, deactivate matching plan preserving
-   *   `highestPlanGeneration`, stop the service (removing ID `2001`), and journal
-   *   `INTERRUPTED_BY_TASK_REMOVED` tagged with the exact `(planId, planGeneration)`.
+   *   paused contract: stop any alarm, cancel boundary alarm, deactivate matching
+   *   plan preserving `highestPlanGeneration`, stop the service (removing ID `2001`),
+   *   and journal `INTERRUPTED_BY_TASK_REMOVED` tagged with the exact
+   *   `(planId, planGeneration)`.
    * - Stale actions targeting a replaced/different plan return `IGNORED_STALE_PLAN`
    *   with zero side effects.
    */
@@ -913,6 +1030,55 @@ class BackgroundExecutionCoordinator(
     expectedPlanGeneration: Long,
     nowMs: Long,
   ): NotificationActionResult = withLock {
+    if (action == NotificationAction.SKIP) {
+      return@withLock NotificationActionResult(
+        outcome = NotificationActionOutcome.IGNORED_DEFERRED,
+        action = action,
+        planId = expectedPlanId,
+        planGeneration = expectedPlanGeneration,
+      )
+    }
+
+    if (action == NotificationAction.DISMISS_ALARM) {
+      val dismissOutcome = audioController?.dismissAlarm(
+        expectedPlanId = expectedPlanId,
+        expectedPlanGeneration = expectedPlanGeneration,
+      ) ?: AlarmDismissOutcome.NOT_PLAYING
+      return@withLock when (dismissOutcome) {
+        AlarmDismissOutcome.DISMISSED -> {
+          notificationGateway?.cancelAlarmAlert()
+          if (!hasActivePlanQuietly()) {
+            stopServiceAndClearError()
+          }
+          NotificationActionResult(
+            outcome = NotificationActionOutcome.DISMISSED_ALARM,
+            action = action,
+            planId = expectedPlanId,
+            planGeneration = expectedPlanGeneration,
+          )
+        }
+        AlarmDismissOutcome.IGNORED_STALE_ALARM -> {
+          NotificationActionResult(
+            outcome = NotificationActionOutcome.IGNORED_STALE_PLAN,
+            action = action,
+            planId = expectedPlanId,
+            planGeneration = expectedPlanGeneration,
+          )
+        }
+        AlarmDismissOutcome.NOT_PLAYING -> {
+          if (!hasActivePlanQuietly()) {
+            notificationGateway?.cancelAlarmAlert()
+          }
+          NotificationActionResult(
+            outcome = NotificationActionOutcome.IGNORED_INACTIVE,
+            action = action,
+            planId = expectedPlanId,
+            planGeneration = expectedPlanGeneration,
+          )
+        }
+      }
+    }
+
     if (!action.isImplementedInD5) {
       return@withLock NotificationActionResult(
         outcome = NotificationActionOutcome.IGNORED_DEFERRED,
@@ -964,6 +1130,8 @@ class BackgroundExecutionCoordinator(
     }
 
     if (!snapshot.active || snapshot.plan == null) {
+      audioController?.stopForInterruption()
+      notificationGateway?.cancelAlarmAlert()
       stopServiceAndClearError()
       return@withLock NotificationActionResult(
         outcome = NotificationActionOutcome.IGNORED_INACTIVE,
@@ -984,6 +1152,8 @@ class BackgroundExecutionCoordinator(
     }
 
     alarmScheduler?.cancelSegment(plan.planGeneration, snapshot.currentSegmentIndex)
+    audioController?.stopForInterruption()
+    notificationGateway?.cancelAlarmAlert()
     stopServiceAndClearError()
 
     try {
@@ -1054,6 +1224,15 @@ class BackgroundExecutionCoordinator(
     lastServiceStartError = null
   }
 
+  private fun hasActivePlanQuietly(): Boolean {
+    val activePlanStore = planStore ?: return false
+    return try {
+      activePlanStore.getSnapshot().active
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   private fun tryDeactivateQuietly(
     activePlanStore: InstalledPlanStore,
     planId: String,
@@ -1112,12 +1291,21 @@ class BackgroundExecutionCoordinator(
           val alarmScheduler = PlanAlarmScheduler(AndroidAlarmManagerGateway(appContext))
           val legacyCleaner = AndroidLegacyNotificationCleanup(appContext)
           val serviceController = AndroidTimerServiceController(appContext)
+          val soundPreferences = AndroidSoundPreferencesStore(appContext)
+          val notificationGateway = AndroidTimerNotificationManager(appContext)
+          val audioController = AlarmAudioController(
+            soundPreferences = soundPreferences,
+            playbackGateway = AndroidAlarmPlaybackGateway(appContext),
+          )
           BackgroundExecutionCoordinator(
             store = store,
             planStore = planStore,
             alarmScheduler = alarmScheduler,
             legacyCleaner = legacyCleaner,
             serviceController = serviceController,
+            audioController = audioController,
+            notificationGateway = notificationGateway,
+            soundPreferences = soundPreferences,
           ).also { sharedInstance = it }
         }
       }
@@ -1204,6 +1392,7 @@ data class TaskRemovedResult(
 /** Outcome returned by [BackgroundExecutionCoordinator.handleNotificationAction]. */
 enum class NotificationActionOutcome {
   APPLIED_PAUSED,
+  DISMISSED_ALARM,
   IGNORED_DEFERRED,
   IGNORED_INACTIVE,
   IGNORED_STALE_PLAN,

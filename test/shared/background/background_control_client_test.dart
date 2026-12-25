@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flutter/services.dart';
+import 'package:flutter/services.dart' hide SystemSoundType;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tawt/features/timer/domain/timer_mode.dart';
 import 'package:tawt/shared/background/background_control_client.dart';
@@ -343,6 +343,69 @@ void main() {
           ),
         ),
       );
+    });
+  });
+
+  group('BackgroundControlClient pickSystemSound (Stage D6)', () {
+    test('returns custom, default null, and silent URIs preserving exact map shape', () async {
+      setMockHandler((call) async {
+        expect(call.method, 'pickSystemSound');
+        final args = call.arguments as Map<Object?, Object?>;
+        final type = args['type'] as String;
+        return switch (type) {
+          'notification' => <Object?, Object?>{
+              'type': 'notification',
+              'uri': 'content://media/internal/audio/media/42',
+            },
+          'alarm' => <Object?, Object?>{
+              'type': 'alarm',
+              'uri': null,
+            },
+          _ => fail('Unexpected type: $type'),
+        };
+      });
+
+      final notif = await client.pickSystemSound(SystemSoundType.notification);
+      expect(notif.type, SystemSoundType.notification);
+      expect(notif.uri, 'content://media/internal/audio/media/42');
+
+      final alarmDefault = await client.pickSystemSound(SystemSoundType.alarm);
+      expect(alarmDefault.type, SystemSoundType.alarm);
+      expect(alarmDefault.uri, isNull);
+
+      setMockHandler((call) async => <Object?, Object?>{
+            'type': 'alarm',
+            'uri': BackgroundControlConstants.silentSoundUri,
+          });
+      final alarmSilent = await client.pickSystemSound(SystemSoundType.alarm);
+      expect(alarmSilent.uri, BackgroundControlConstants.silentSoundUri);
+    });
+
+    test('maps SOUND_PICKER_CANCELLED, SOUND_PICKER_BUSY, and SOUND_PICKER_UNAVAILABLE', () async {
+      for (final entry in <String, BackgroundControlErrorCode>{
+        'SOUND_PICKER_CANCELLED': BackgroundControlErrorCode.soundPickerCancelled,
+        'SOUND_PICKER_BUSY': BackgroundControlErrorCode.soundPickerBusy,
+        'SOUND_PICKER_UNAVAILABLE': BackgroundControlErrorCode.soundPickerUnavailable,
+      }.entries) {
+        setMockHandler((call) async {
+          throw PlatformException(
+            code: entry.key,
+            message: entry.key,
+            details: <String, Object?>{'errorCode': entry.key},
+          );
+        });
+
+        await expectLater(
+          () => client.pickSystemSound(SystemSoundType.notification),
+          throwsA(
+            isA<BackgroundControlException>().having(
+              (e) => e.errorCode,
+              'errorCode',
+              entry.value,
+            ),
+          ),
+        );
+      }
     });
   });
 }

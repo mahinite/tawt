@@ -14,6 +14,7 @@ abstract final class BackgroundControlConstants {
   static const int maxReasonLength = 128;
   static const int noPlanGeneration = -1;
   static const String channelName = 'dev.tawt.tawt/background_control/v1';
+  static const String silentSoundUri = 'silent';
 }
 
 /// Health status reported for native `installed_plan.v1.json`.
@@ -75,6 +76,8 @@ enum BackgroundControlErrorCode {
   legacyCleanupFailed('LEGACY_CLEANUP_FAILED'),
   platformUnavailable('PLATFORM_UNAVAILABLE'),
   soundPickerUnavailable('SOUND_PICKER_UNAVAILABLE'),
+  soundPickerCancelled('SOUND_PICKER_CANCELLED'),
+  soundPickerBusy('SOUND_PICKER_BUSY'),
   internalError('INTERNAL_ERROR'),
   channelUnavailable('CHANNEL_UNAVAILABLE'),
   timeout('TIMEOUT'),
@@ -108,6 +111,9 @@ enum BackgroundControlErrorCode {
       'PLATFORM_UNAVAILABLE' => BackgroundControlErrorCode.platformUnavailable,
       'SOUND_PICKER_UNAVAILABLE' =>
         BackgroundControlErrorCode.soundPickerUnavailable,
+      'SOUND_PICKER_CANCELLED' =>
+        BackgroundControlErrorCode.soundPickerCancelled,
+      'SOUND_PICKER_BUSY' => BackgroundControlErrorCode.soundPickerBusy,
       'INTERNAL_ERROR' => BackgroundControlErrorCode.internalError,
       _ => null,
     };
@@ -672,8 +678,11 @@ final class BackgroundControlClient {
     return NotificationPermissionResult.parseChannelMap(raw);
   }
 
-  /// Invokes `pickSystemSound(type)`. Returns `SOUND_PICKER_UNAVAILABLE` until
-  /// Stage D6 wires `RingtoneManager.ACTION_RINGTONE_PICKER` in `MainActivity`.
+  /// Opens the native Android system ringtone/alarm picker (`type`:
+  /// `notification` or `alarm`). Returns `{"type": ..., "uri": ...}` where
+  /// `null` URI means system default and [BackgroundControlConstants.silentSoundUri]
+  /// means Silent. Throws [BackgroundControlErrorCode.soundPickerCancelled] when
+  /// the user cancels without changing the saved selection.
   Future<PickSystemSoundResult> pickSystemSound(SystemSoundType type) async {
     final raw = await _invoke(
       methodPickSystemSound,

@@ -397,7 +397,7 @@ class StageD5ServiceAndNotificationTest {
       val p1 = threeSegmentPlan("plan-p", 5L)
       hPause.coordinator.installPlan(TransitionPlanJsonCodec.encodePlan(p1))
 
-      // Deferred actions (SKIP / DISMISS_ALARM) mutate nothing.
+      // Reserved action (SKIP) stays deferred and mutates nothing.
       val skipRes = hPause.coordinator.handleNotificationAction(
         NotificationAction.SKIP,
         p1.planId,
@@ -405,13 +405,14 @@ class StageD5ServiceAndNotificationTest {
         baseStartMs + 10_000L,
       )
       assertEquals(NotificationActionOutcome.IGNORED_DEFERRED, skipRes.outcome)
+      // Stage D6 activates DISMISS_ALARM; with no alarm playing it safely ignores without mutating p1.
       val dismissRes = hPause.coordinator.handleNotificationAction(
         NotificationAction.DISMISS_ALARM,
         p1.planId,
         p1.planGeneration,
         baseStartMs + 10_000L,
       )
-      assertEquals(NotificationActionOutcome.IGNORED_DEFERRED, dismissRes.outcome)
+      assertEquals(NotificationActionOutcome.IGNORED_INACTIVE, dismissRes.outcome)
       assertTrue(hPause.coordinator.getInstalledPlanStatus().active)
       assertNotNull(hPause.service.activeContent)
       assertFalse(hPause.coordinator.hasPendingEvents())
