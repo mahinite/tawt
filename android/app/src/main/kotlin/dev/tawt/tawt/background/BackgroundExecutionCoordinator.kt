@@ -18,6 +18,8 @@ import java.util.concurrent.locks.ReentrantLock
 class BackgroundExecutionCoordinator(
   private val store: NativeEventJournalStore,
   private val planStore: InstalledPlanStore? = null,
+  private val alarmScheduler: PlanAlarmScheduler? = null,
+  private val legacyCleaner: LegacyNotificationCleaner? = null,
 ) {
   private val lock = ReentrantLock(true)
 
@@ -116,15 +118,20 @@ class BackgroundExecutionCoordinator(
    * 3. Strictly decodes and validates [planJson].
    * 4. Rejects stale/conflicting generations via [InstalledPlanStore.validateInstall].
    * 5. Registers `(planId, planGeneration, lastSegmentIndex)` in the journal header.
-   * 6. Atomically writes `installed_plan.v1.json`.
+   * 6. Atomically writes `installed_plan.v1.json` (`activeAlarmArmed = false`).
+   * 7. If [alarmScheduler] is configured, cancels any previous plan alarm and arms
+   *    ONLY segment 0's boundary (`setExactAndAllowWhileIdle` or inexact fallback),
+   *    setting `activeAlarmArmed = true` only if scheduling actually succeeded.
    *
    * Note: if step 6 encounters an I/O error after step 5 commits journal bounds,
    * `installed_plan.v1.json` remains untouched and callers must allocate a higher
-   * `planGeneration` on retry.
+   * `planGeneration` on retry. If step 7 fails, `activeAlarmArmed` stays `false`
+   * on disk and in the returned status so callers are never misled.
    */
   fun installPlan(planJson: String): InstallPlanResult = runWithClearJournalBarrier {
     val activePlanStore = requirePlanStore()
     activePlanStore.assertReady()
+    val previousSnapshot = activePlanStore.getSnapshot()
     val plan = TransitionPlanJsonCodec.decodePlan(planJson)
     activePlanStore.validateInstall(plan)
     store.registerPlanBounds(
@@ -132,15 +139,648 @@ class BackgroundExecutionCoordinator(
       planGeneration = plan.planGeneration,
       finalSegmentIndex = plan.segments.lastIndex,
     )
-    activePlanStore.installValidatedPlan(plan)
+    val installResult = activePlanStore.installValidatedPlan(plan)
+
+    val scheduler = alarmScheduler ?: return@runWithClearJournalBarrier installResult
+    if (previousSnapshot.active && previousSnapshot.plan != null) {
+      scheduler.cancelSegment(
+        planGeneration = previousSnapshot.plan.planGeneration,
+        segmentIndex = previousSnapshot.currentSegmentIndex,
+      )
+    }
+
+    val scheduleResult = scheduler.scheduleSegment(plan = plan, segment = plan.segments[0])
+    if (scheduleResult is AlarmScheduleResult.Scheduled) {
+      activePlanStore.setActiveAlarmArmed(
+        expectedPlanId = plan.planId,
+        expectedPlanGeneration = plan.planGeneration,
+        expectedSegmentIndex = 0,
+        armed = true,
+      )
+    }
+    InstallPlanResult(
+      installed = true,
+      status = activePlanStore.getStatus(),
+    )
   }
 
   /**
    * Cancels the active plan (or advances the inactive cancellation tombstone)
-   * inside the shared fair lock and clear-journal barrier.
+   * inside the shared fair lock and clear-journal barrier, cancelling any armed
+   * boundary alarm for the previously active plan.
    */
   fun cancelPlan(planGeneration: Long, reason: String): CancelPlanResult = runWithClearJournalBarrier {
-    requirePlanStore().cancelPlan(planGeneration = planGeneration, reason = reason)
+    val activePlanStore = requirePlanStore()
+    activePlanStore.assertReady()
+    val previousSnapshot = activePlanStore.getSnapshot()
+    val cancelResult = activePlanStore.cancelPlan(planGeneration = planGeneration, reason = reason)
+    if (cancelResult.wasActive && previousSnapshot.plan != null) {
+      alarmScheduler?.cancelSegment(
+        planGeneration = previousSnapshot.plan.planGeneration,
+        segmentIndex = previousSnapshot.currentSegmentIndex,
+      )
+    }
+    cancelResult
+  }
+
+  /**
+   * Arms (or re-arms) the alarm for the currently active segment and persists
+   * the resulting `activeAlarmArmed` flag inside the shared fair lock.
+   */
+  fun scheduleActivePlanAlarm(): AlarmScheduleResult = withLock {
+    val activePlanStore = requirePlanStore()
+    val scheduler = alarmScheduler ?: return@withLock AlarmScheduleResult.Failure(
+      errorCode = "ALARM_SCHEDULER_UNAVAILABLE",
+      message = "Alarm scheduler is not configured",
+    )
+    activePlanStore.assertReady()
+    val snapshot = activePlanStore.getSnapshot()
+    if (!snapshot.active || snapshot.plan == null) {
+      return@withLock AlarmScheduleResult.Failure(
+        errorCode = "NO_ACTIVE_PLAN",
+        message = "No active installed plan to schedule",
+      )
+    }
+    val plan = snapshot.plan
+    val segmentIndex = snapshot.currentSegmentIndex
+    val segment = plan.segments[segmentIndex]
+    val scheduleResult = scheduler.scheduleSegment(plan = plan, segment = segment)
+    val armed = scheduleResult is AlarmScheduleResult.Scheduled
+    activePlanStore.setActiveAlarmArmed(
+      expectedPlanId = plan.planId,
+      expectedPlanGeneration = plan.planGeneration,
+      expectedSegmentIndex = segmentIndex,
+      armed = armed,
+    )
+    scheduleResult
+  }
+
+  /**
+   * Processes a delivered [PlanBoundaryTrigger] under the shared fair lock
+   * without requiring a running Flutter isolate.
+   *
+   * Strictly validates `(planId, planGeneration, segmentId, segmentIndex, mode,
+   * cycleCount, scheduledAtMs)` against the authoritative [InstalledPlanStore]
+   * snapshot, journals `BOUNDARY_REACHED` followed by either
+   * `TRANSITION_EXECUTED` (and next single-segment alarm) or `PLAN_EXHAUSTED`
+   * (and plan deactivation).
+   */
+  fun handleBoundary(
+    trigger: PlanBoundaryTrigger,
+    nowMs: Long,
+  ): BoundaryHandlingResult = withLock {
+    val activePlanStore = planStore ?: return@withLock BoundaryHandlingResult(
+      outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
+      message = "Installed plan store is not configured",
+    )
+
+    val status = try {
+      activePlanStore.load()
+    } catch (e: Exception) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
+        message = e.message ?: "Failed to load installed plan store",
+      )
+    }
+    if (status.health != InstalledPlanHealth.HEALTHY) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
+        message = status.errorMessage ?: "Installed plan store is ${status.health.id}",
+      )
+    }
+
+    val snapshot = try {
+      activePlanStore.getSnapshot()
+    } catch (e: Exception) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
+        message = e.message ?: "Failed to read installed plan snapshot",
+      )
+    }
+
+    if (!snapshot.active || snapshot.plan == null) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.IGNORED_INACTIVE,
+        planId = trigger.planId,
+        planGeneration = trigger.planGeneration,
+        segmentIndex = trigger.segmentIndex,
+      )
+    }
+
+    val plan = snapshot.plan
+    if (plan.planId != trigger.planId || plan.planGeneration != trigger.planGeneration) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.IGNORED_STALE_PLAN,
+        planId = trigger.planId,
+        planGeneration = trigger.planGeneration,
+        segmentIndex = trigger.segmentIndex,
+      )
+    }
+    if (trigger.segmentIndex !in plan.segments.indices) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.IGNORED_INVALID_SEGMENT,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        segmentIndex = trigger.segmentIndex,
+      )
+    }
+
+    val segment = plan.segments[trigger.segmentIndex]
+    if (segment.segmentId != trigger.segmentId ||
+      segment.mode != trigger.expectedMode ||
+      segment.cycleCount != trigger.expectedCycleCount ||
+      segment.endMs != trigger.scheduledAtMs
+    ) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.IGNORED_SEGMENT_MISMATCH,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        segmentIndex = trigger.segmentIndex,
+      )
+    }
+
+    if (trigger.segmentIndex < snapshot.currentSegmentIndex) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.IGNORED_DUPLICATE,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        segmentIndex = trigger.segmentIndex,
+      )
+    }
+    if (trigger.segmentIndex > snapshot.currentSegmentIndex) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.IGNORED_OUT_OF_ORDER,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        segmentIndex = trigger.segmentIndex,
+      )
+    }
+
+    val safeNowMs = maxOf(0L, nowMs)
+    val boundaryEventId = PlanAlarmConstants.buildDeterministicEventId(
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      suffix = "${segment.segmentIndex}:boundaryReached",
+    )
+    try {
+      store.appendEvent(
+        EventAppendRequest(
+          eventId = boundaryEventId,
+          type = NativeEventType.BOUNDARY_REACHED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          segmentId = segment.segmentId,
+          segmentIndex = segment.segmentIndex,
+          expectedMode = segment.mode,
+          expectedCycleCount = segment.cycleCount,
+          scheduledAtMs = segment.endMs,
+          occurredAtMs = safeNowMs,
+        ),
+      )
+    } catch (e: NativeJournalException) {
+      when (e.errorCode) {
+        JournalErrorCode.PLAN_ALREADY_EXHAUSTED -> {
+          alarmScheduler?.cancelSegment(plan.planGeneration, segment.segmentIndex)
+          tryDeactivateQuietly(activePlanStore, plan.planId, plan.planGeneration)
+          return@withLock BoundaryHandlingResult(
+            outcome = BoundaryHandlingOutcome.IGNORED_DUPLICATE,
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            segmentIndex = segment.segmentIndex,
+          )
+        }
+        JournalErrorCode.DUPLICATE_EVENT,
+        JournalErrorCode.DUPLICATE_EVENT_ID -> {
+          // Crash-recovery path: boundaryReached was already committed before a previous
+          // process death; continue to finish advancing or exhausting the current segment.
+        }
+        else -> {
+          return@withLock BoundaryHandlingResult(
+            outcome = BoundaryHandlingOutcome.FAILED_JOURNAL,
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            segmentIndex = segment.segmentIndex,
+            message = e.message,
+          )
+        }
+      }
+    }
+
+    if (segment.autoStartNext) {
+      val nextIndex = segment.segmentIndex + 1
+      if (nextIndex !in plan.segments.indices) {
+        return@withLock BoundaryHandlingResult(
+          outcome = BoundaryHandlingOutcome.IGNORED_INVALID_SEGMENT,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          segmentIndex = segment.segmentIndex,
+          message = "autoStartNext is true but segment $nextIndex does not exist",
+        )
+      }
+      val nextSegment = plan.segments[nextIndex]
+      val transitionEventId = PlanAlarmConstants.buildDeterministicEventId(
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        suffix = "${nextSegment.segmentIndex}:transitionExecuted",
+      )
+      try {
+        store.appendEvent(
+          EventAppendRequest(
+            eventId = transitionEventId,
+            type = NativeEventType.TRANSITION_EXECUTED,
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            segmentId = nextSegment.segmentId,
+            segmentIndex = nextSegment.segmentIndex,
+            expectedMode = nextSegment.mode,
+            expectedCycleCount = nextSegment.cycleCount,
+            scheduledAtMs = nextSegment.startMs,
+            occurredAtMs = safeNowMs,
+          ),
+        )
+      } catch (e: NativeJournalException) {
+        if (e.errorCode != JournalErrorCode.DUPLICATE_EVENT &&
+          e.errorCode != JournalErrorCode.DUPLICATE_EVENT_ID
+        ) {
+          return@withLock BoundaryHandlingResult(
+            outcome = BoundaryHandlingOutcome.FAILED_JOURNAL,
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            segmentIndex = segment.segmentIndex,
+            message = e.message,
+          )
+        }
+      }
+
+      try {
+        activePlanStore.advanceToSegment(
+          expectedPlanId = plan.planId,
+          expectedPlanGeneration = plan.planGeneration,
+          fromSegmentIndex = segment.segmentIndex,
+          toSegmentIndex = nextIndex,
+        )
+      } catch (e: Exception) {
+        return@withLock BoundaryHandlingResult(
+          outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          segmentIndex = segment.segmentIndex,
+          message = e.message ?: "Failed to advance installed plan cursor",
+        )
+      }
+
+      alarmScheduler?.cancelSegment(plan.planGeneration, segment.segmentIndex)
+
+      val scheduler = alarmScheduler
+      if (scheduler == null) {
+        return@withLock BoundaryHandlingResult(
+          outcome = BoundaryHandlingOutcome.ADVANCED_SCHEDULE_FAILED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          segmentIndex = segment.segmentIndex,
+          nextSegmentIndex = nextIndex,
+          message = "Alarm scheduler is not configured",
+        )
+      }
+
+      return@withLock when (val scheduleResult = scheduler.scheduleSegment(plan, nextSegment)) {
+        is AlarmScheduleResult.Scheduled -> {
+          try {
+            activePlanStore.setActiveAlarmArmed(
+              expectedPlanId = plan.planId,
+              expectedPlanGeneration = plan.planGeneration,
+              expectedSegmentIndex = nextIndex,
+              armed = true,
+            )
+          } catch (_: Exception) {
+            // Next alarm is armed; surface storage issue honestly on next load.
+          }
+          BoundaryHandlingResult(
+            outcome = BoundaryHandlingOutcome.ADVANCED,
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            segmentIndex = segment.segmentIndex,
+            nextSegmentIndex = nextIndex,
+            scheduleMode = scheduleResult.mode,
+          )
+        }
+        is AlarmScheduleResult.Failure -> {
+          BoundaryHandlingResult(
+            outcome = BoundaryHandlingOutcome.ADVANCED_SCHEDULE_FAILED,
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            segmentIndex = segment.segmentIndex,
+            nextSegmentIndex = nextIndex,
+            message = scheduleResult.message,
+          )
+        }
+      }
+    }
+
+    val exhaustedEventId = PlanAlarmConstants.buildDeterministicEventId(
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      suffix = "${segment.segmentIndex}:planExhausted",
+    )
+    try {
+      store.appendEvent(
+        EventAppendRequest(
+          eventId = exhaustedEventId,
+          type = NativeEventType.PLAN_EXHAUSTED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          segmentId = segment.segmentId,
+          segmentIndex = segment.segmentIndex,
+          expectedMode = segment.mode,
+          expectedCycleCount = segment.cycleCount,
+          scheduledAtMs = segment.endMs,
+          occurredAtMs = safeNowMs,
+        ),
+      )
+    } catch (e: NativeJournalException) {
+      if (e.errorCode != JournalErrorCode.DUPLICATE_EVENT &&
+        e.errorCode != JournalErrorCode.DUPLICATE_EVENT_ID
+      ) {
+        return@withLock BoundaryHandlingResult(
+          outcome = BoundaryHandlingOutcome.FAILED_JOURNAL,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          segmentIndex = segment.segmentIndex,
+          message = e.message,
+        )
+      }
+    }
+
+    alarmScheduler?.cancelSegment(plan.planGeneration, segment.segmentIndex)
+    try {
+      activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
+    } catch (e: Exception) {
+      return@withLock BoundaryHandlingResult(
+        outcome = BoundaryHandlingOutcome.FAILED_STORAGE,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        segmentIndex = segment.segmentIndex,
+        message = e.message ?: "Failed to deactivate exhausted plan",
+      )
+    }
+
+    BoundaryHandlingResult(
+      outcome = BoundaryHandlingOutcome.EXHAUSTED,
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      segmentIndex = segment.segmentIndex,
+      stopReason = plan.terminalState.stopReason,
+    )
+  }
+
+  /**
+   * Conservative Stage D4 reboot/update recovery:
+   * - Unconditionally cancels legacy notification ID `1001` (preserving D2 cleanup).
+   * - Never resumes a timer or schedules future alarms after reboot.
+   * - When an active plan exists (whether its deadline is future or already elapsed),
+   *   cancels any leftover boundary alarm, marks the plan inactive preserving
+   *   `highestPlanGeneration`, and records `interruptedByReboot` tagged with the
+   *   exact `(planId, planGeneration)`.
+   * - When missing, inactive, cancelled, completed, or corrupt/unreadable, emits
+   *   NO unowned interruption event.
+   */
+  fun handleBootRecovery(nowMs: Long): BootRecoveryResult = withLock {
+    val legacyCleanupOk = try {
+      legacyCleaner?.cancelLegacyNotification1001()?.ok ?: true
+    } catch (_: Exception) {
+      false
+    }
+
+    val activePlanStore = planStore ?: return@withLock BootRecoveryResult(
+      outcome = BootRecoveryOutcome.STORAGE_UNAVAILABLE,
+      legacyCleanupOk = legacyCleanupOk,
+      message = "Installed plan store is not configured",
+    )
+
+    val status = try {
+      activePlanStore.load()
+    } catch (e: Exception) {
+      return@withLock BootRecoveryResult(
+        outcome = BootRecoveryOutcome.STORAGE_UNAVAILABLE,
+        legacyCleanupOk = legacyCleanupOk,
+        message = e.message ?: "Failed to load installed plan store",
+      )
+    }
+    if (status.health != InstalledPlanHealth.HEALTHY) {
+      return@withLock BootRecoveryResult(
+        outcome = BootRecoveryOutcome.STORAGE_UNAVAILABLE,
+        legacyCleanupOk = legacyCleanupOk,
+        message = status.errorMessage ?: "Installed plan store is ${status.health.id}",
+      )
+    }
+
+    val snapshot = try {
+      activePlanStore.getSnapshot()
+    } catch (e: Exception) {
+      return@withLock BootRecoveryResult(
+        outcome = BootRecoveryOutcome.STORAGE_UNAVAILABLE,
+        legacyCleanupOk = legacyCleanupOk,
+        message = e.message ?: "Failed to read installed plan snapshot",
+      )
+    }
+
+    if (!snapshot.active || snapshot.plan == null) {
+      return@withLock BootRecoveryResult(
+        outcome = BootRecoveryOutcome.NO_ACTIVE_PLAN,
+        legacyCleanupOk = legacyCleanupOk,
+      )
+    }
+
+    val plan = snapshot.plan
+    val currentIndex = snapshot.currentSegmentIndex
+    val safeNowMs = maxOf(0L, nowMs)
+    val hadElapsedBoundary = plan.segments[currentIndex].endMs <= safeNowMs
+
+    alarmScheduler?.cancelSegment(plan.planGeneration, currentIndex)
+    try {
+      activePlanStore.deactivatePlanIfMatching(plan.planId, plan.planGeneration)
+    } catch (e: Exception) {
+      return@withLock BootRecoveryResult(
+        outcome = BootRecoveryOutcome.STORAGE_UNAVAILABLE,
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        hadElapsedBoundary = hadElapsedBoundary,
+        legacyCleanupOk = legacyCleanupOk,
+        message = e.message ?: "Failed to deactivate plan on boot",
+      )
+    }
+
+    val rebootEventId = PlanAlarmConstants.buildDeterministicEventId(
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      suffix = "interruptedByReboot",
+    )
+    try {
+      store.appendEvent(
+        EventAppendRequest(
+          eventId = rebootEventId,
+          type = NativeEventType.INTERRUPTED_BY_REBOOT,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          occurredAtMs = safeNowMs,
+        ),
+      )
+    } catch (e: NativeJournalException) {
+      if (e.errorCode != JournalErrorCode.DUPLICATE_EVENT &&
+        e.errorCode != JournalErrorCode.DUPLICATE_EVENT_ID
+      ) {
+        return@withLock BootRecoveryResult(
+          outcome = BootRecoveryOutcome.JOURNAL_FAILED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          hadElapsedBoundary = hadElapsedBoundary,
+          legacyCleanupOk = legacyCleanupOk,
+          message = e.message,
+        )
+      }
+    }
+
+    BootRecoveryResult(
+      outcome = BootRecoveryOutcome.INTERRUPTED_ACTIVE_PLAN,
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      hadElapsedBoundary = hadElapsedBoundary,
+      legacyCleanupOk = legacyCleanupOk,
+    )
+  }
+
+  /**
+   * Handles API 31+ `ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`.
+   *
+   * When revoked mid-plan, emits `alarmPermissionLost` tagged with the active
+   * `(planId, planGeneration)` and re-schedules the current segment via the
+   * inexact `setAndAllowWhileIdle` fallback. When granted mid-plan, upgrades
+   * the active boundary alarm to `setExactAndAllowWhileIdle`.
+   */
+  fun handleExactAlarmPermissionChanged(nowMs: Long): ExactAlarmPermissionResult = withLock {
+    val activePlanStore = planStore ?: return@withLock ExactAlarmPermissionResult(
+      outcome = ExactAlarmPermissionOutcome.STORAGE_UNAVAILABLE,
+      message = "Installed plan store is not configured",
+    )
+    val scheduler = alarmScheduler ?: return@withLock ExactAlarmPermissionResult(
+      outcome = ExactAlarmPermissionOutcome.NO_ACTIVE_PLAN,
+      message = "Alarm scheduler is not configured",
+    )
+
+    val status = try {
+      activePlanStore.load()
+    } catch (e: Exception) {
+      return@withLock ExactAlarmPermissionResult(
+        outcome = ExactAlarmPermissionOutcome.STORAGE_UNAVAILABLE,
+        message = e.message ?: "Failed to load installed plan store",
+      )
+    }
+    if (status.health != InstalledPlanHealth.HEALTHY) {
+      return@withLock ExactAlarmPermissionResult(
+        outcome = ExactAlarmPermissionOutcome.STORAGE_UNAVAILABLE,
+        message = status.errorMessage ?: "Installed plan store is ${status.health.id}",
+      )
+    }
+
+    val snapshot = try {
+      activePlanStore.getSnapshot()
+    } catch (e: Exception) {
+      return@withLock ExactAlarmPermissionResult(
+        outcome = ExactAlarmPermissionOutcome.STORAGE_UNAVAILABLE,
+        message = e.message ?: "Failed to read installed plan snapshot",
+      )
+    }
+
+    if (!snapshot.active || snapshot.plan == null) {
+      return@withLock ExactAlarmPermissionResult(
+        outcome = ExactAlarmPermissionOutcome.NO_ACTIVE_PLAN,
+      )
+    }
+
+    val plan = snapshot.plan
+    val currentIndex = snapshot.currentSegmentIndex
+    val segment = plan.segments[currentIndex]
+    val canExact = scheduler.canScheduleExactAlarms()
+    var eventRecorded = false
+
+    if (!canExact) {
+      val eventId = PlanAlarmConstants.buildDeterministicEventId(
+        planId = plan.planId,
+        planGeneration = plan.planGeneration,
+        suffix = "alarmPermissionLost",
+      )
+      try {
+        store.appendEvent(
+          EventAppendRequest(
+            eventId = eventId,
+            type = NativeEventType.ALARM_PERMISSION_LOST,
+            planId = plan.planId,
+            planGeneration = plan.planGeneration,
+            occurredAtMs = maxOf(0L, nowMs),
+          ),
+        )
+        eventRecorded = true
+      } catch (_: NativeJournalException) {
+        // Proceed to keep the fallback alarm accurate even if duplicate/full.
+      }
+    }
+
+    when (val scheduleResult = scheduler.scheduleSegment(plan, segment)) {
+      is AlarmScheduleResult.Scheduled -> {
+        try {
+          activePlanStore.setActiveAlarmArmed(
+            expectedPlanId = plan.planId,
+            expectedPlanGeneration = plan.planGeneration,
+            expectedSegmentIndex = currentIndex,
+            armed = true,
+          )
+        } catch (_: Exception) {
+          // Leave next load authoritative.
+        }
+        ExactAlarmPermissionResult(
+          outcome = if (scheduleResult.mode == AlarmScheduleMode.EXACT) {
+            ExactAlarmPermissionOutcome.REARMED_EXACT
+          } else {
+            ExactAlarmPermissionOutcome.DEGRADED_TO_INEXACT
+          },
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          eventRecorded = eventRecorded,
+          scheduleMode = scheduleResult.mode,
+        )
+      }
+      is AlarmScheduleResult.Failure -> {
+        try {
+          activePlanStore.setActiveAlarmArmed(
+            expectedPlanId = plan.planId,
+            expectedPlanGeneration = plan.planGeneration,
+            expectedSegmentIndex = currentIndex,
+            armed = false,
+          )
+        } catch (_: Exception) {
+          // Leave next load authoritative.
+        }
+        ExactAlarmPermissionResult(
+          outcome = ExactAlarmPermissionOutcome.SCHEDULE_FAILED,
+          planId = plan.planId,
+          planGeneration = plan.planGeneration,
+          eventRecorded = eventRecorded,
+          message = scheduleResult.message,
+        )
+      }
+    }
+  }
+
+  private fun tryDeactivateQuietly(
+    activePlanStore: InstalledPlanStore,
+    planId: String,
+    planGeneration: Long,
+  ) {
+    try {
+      activePlanStore.deactivatePlanIfMatching(planId, planGeneration)
+    } catch (_: Exception) {
+      // Best-effort cleanup only.
+    }
   }
 
   private fun requirePlanStore(): InstalledPlanStore {
@@ -186,9 +826,77 @@ class BackgroundExecutionCoordinator(
             fileOps = AndroidAtomicFileOps(),
           )
           val planStore = InstalledPlanStore(planFileIO)
-          BackgroundExecutionCoordinator(store, planStore).also { sharedInstance = it }
+          val alarmScheduler = PlanAlarmScheduler(AndroidAlarmManagerGateway(appContext))
+          val legacyCleaner = AndroidLegacyNotificationCleanup(appContext)
+          BackgroundExecutionCoordinator(
+            store = store,
+            planStore = planStore,
+            alarmScheduler = alarmScheduler,
+            legacyCleaner = legacyCleaner,
+          ).also { sharedInstance = it }
         }
       }
     }
   }
 }
+
+/** Outcome returned by [BackgroundExecutionCoordinator.handleBoundary]. */
+enum class BoundaryHandlingOutcome {
+  ADVANCED,
+  ADVANCED_SCHEDULE_FAILED,
+  EXHAUSTED,
+  IGNORED_INACTIVE,
+  IGNORED_STALE_PLAN,
+  IGNORED_INVALID_SEGMENT,
+  IGNORED_SEGMENT_MISMATCH,
+  IGNORED_OUT_OF_ORDER,
+  IGNORED_DUPLICATE,
+  FAILED_STORAGE,
+  FAILED_JOURNAL,
+}
+
+data class BoundaryHandlingResult(
+  val outcome: BoundaryHandlingOutcome,
+  val planId: String? = null,
+  val planGeneration: Long? = null,
+  val segmentIndex: Int? = null,
+  val nextSegmentIndex: Int? = null,
+  val scheduleMode: AlarmScheduleMode? = null,
+  val stopReason: TransitionPlanStopReason? = null,
+  val message: String? = null,
+)
+
+/** Outcome returned by [BackgroundExecutionCoordinator.handleBootRecovery]. */
+enum class BootRecoveryOutcome {
+  NO_ACTIVE_PLAN,
+  INTERRUPTED_ACTIVE_PLAN,
+  STORAGE_UNAVAILABLE,
+  JOURNAL_FAILED,
+}
+
+data class BootRecoveryResult(
+  val outcome: BootRecoveryOutcome,
+  val planId: String? = null,
+  val planGeneration: Long? = null,
+  val hadElapsedBoundary: Boolean = false,
+  val legacyCleanupOk: Boolean = true,
+  val message: String? = null,
+)
+
+/** Outcome returned by [BackgroundExecutionCoordinator.handleExactAlarmPermissionChanged]. */
+enum class ExactAlarmPermissionOutcome {
+  NO_ACTIVE_PLAN,
+  REARMED_EXACT,
+  DEGRADED_TO_INEXACT,
+  SCHEDULE_FAILED,
+  STORAGE_UNAVAILABLE,
+}
+
+data class ExactAlarmPermissionResult(
+  val outcome: ExactAlarmPermissionOutcome,
+  val planId: String? = null,
+  val planGeneration: Long? = null,
+  val eventRecorded: Boolean = false,
+  val scheduleMode: AlarmScheduleMode? = null,
+  val message: String? = null,
+)

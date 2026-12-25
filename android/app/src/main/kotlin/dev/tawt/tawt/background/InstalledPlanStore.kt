@@ -191,6 +191,117 @@ class InstalledPlanStore(
     )
   }
 
+  /**
+   * Updates `activeAlarmArmed` for the currently active plan matching
+   * ([expectedPlanId], [expectedPlanGeneration], [expectedSegmentIndex]).
+   *
+   * Returns `true` if persisted, or `false` when the stored snapshot no longer
+   * matches (already cancelled, replaced, or advanced). Fails closed on corrupt
+   * or unreadable storage.
+   */
+  fun setActiveAlarmArmed(
+    expectedPlanId: String,
+    expectedPlanGeneration: Long,
+    expectedSegmentIndex: Int,
+    armed: Boolean,
+  ): Boolean {
+    ensureLoaded()
+    assertReadableAndValid()
+
+    if (!snapshot.active) return false
+    val activePlan = snapshot.plan ?: return false
+    if (activePlan.planId != expectedPlanId ||
+      activePlan.planGeneration != expectedPlanGeneration ||
+      snapshot.currentSegmentIndex != expectedSegmentIndex
+    ) {
+      return false
+    }
+    if (snapshot.activeAlarmArmed == armed) {
+      return true
+    }
+
+    val candidate = snapshot.copy(activeAlarmArmed = armed)
+    val encoded = TransitionPlanJsonCodec.encodeSnapshotBytes(candidate)
+    commitSnapshot(candidate, encoded)
+    return true
+  }
+
+  /**
+   * Atomically advances the active plan cursor from [fromSegmentIndex] to
+   * [toSegmentIndex] with `activeAlarmArmed = false` so callers persist the
+   * cursor transition before attempting to arm the next boundary alarm.
+   *
+   * Returns `true` if advanced, or `false` if the snapshot no longer matches
+   * the expected active plan/cursor.
+   */
+  fun advanceToSegment(
+    expectedPlanId: String,
+    expectedPlanGeneration: Long,
+    fromSegmentIndex: Int,
+    toSegmentIndex: Int,
+  ): Boolean {
+    ensureLoaded()
+    assertReadableAndValid()
+
+    if (!snapshot.active) return false
+    val activePlan = snapshot.plan ?: return false
+    if (activePlan.planId != expectedPlanId ||
+      activePlan.planGeneration != expectedPlanGeneration ||
+      snapshot.currentSegmentIndex != fromSegmentIndex
+    ) {
+      return false
+    }
+    if (toSegmentIndex != fromSegmentIndex + 1 || toSegmentIndex !in activePlan.segments.indices) {
+      throw InstalledPlanException(
+        PlanErrorCode.INVALID_PLAN,
+        "Cannot advance segment cursor from $fromSegmentIndex to $toSegmentIndex for '${activePlan.planId}'",
+      )
+    }
+
+    val candidate = snapshot.copy(
+      currentSegmentIndex = toSegmentIndex,
+      activeAlarmArmed = false,
+    )
+    val encoded = TransitionPlanJsonCodec.encodeSnapshotBytes(candidate)
+    commitSnapshot(candidate, encoded)
+    return true
+  }
+
+  /**
+   * Marks the active plan inactive (preserving `highestPlanGeneration` and
+   * setting `activeAlarmArmed = false`) only when it matches
+   * ([expectedPlanId], [expectedPlanGeneration]).
+   *
+   * Returns `true` if deactivated, or `false` if no matching active plan exists.
+   */
+  fun deactivatePlanIfMatching(
+    expectedPlanId: String,
+    expectedPlanGeneration: Long,
+  ): Boolean {
+    ensureLoaded()
+    assertReadableAndValid()
+
+    if (!snapshot.active) return false
+    val activePlan = snapshot.plan ?: return false
+    if (activePlan.planId != expectedPlanId ||
+      activePlan.planGeneration != expectedPlanGeneration
+    ) {
+      return false
+    }
+
+    val candidate = InstalledPlanSnapshot(
+      schemaVersion = InstalledPlanConstants.SCHEMA_VERSION,
+      active = false,
+      plan = null,
+      currentSegmentIndex = InstalledPlanConstants.NO_SEGMENT_INDEX,
+      highestPlanGeneration = maxOf(snapshot.highestPlanGeneration, expectedPlanGeneration),
+      activeAlarmArmed = false,
+    )
+    val encoded = TransitionPlanJsonCodec.encodeSnapshotBytes(candidate)
+    commitSnapshot(candidate, encoded)
+    return true
+  }
+
   private fun ensureLoaded() {
     if (!loaded) {
       reloadFromDisk()
