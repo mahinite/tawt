@@ -1,20 +1,23 @@
 package dev.tawt.tawt.background
 
 import android.content.Context
+import java.io.File
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * Single process-wide serialization boundary around [NativeEventJournalStore].
+ * Single process-wide serialization boundary around [NativeEventJournalStore]
+ * and [InstalledPlanStore].
  *
  * Owns the shared fair [ReentrantLock] so all journal mutations, reads,
- * acknowledgements, bounds registrations, and future plan install/cancel
- * operations cannot race with one another.
+ * acknowledgements, bounds registrations, and plan install/cancel operations
+ * cannot race with one another.
  *
  * Intentionally does NOT implement timer transitions, task accounting, alarms,
  * foreground services, or notifications.
  */
 class BackgroundExecutionCoordinator(
   private val store: NativeEventJournalStore,
+  private val planStore: InstalledPlanStore? = null,
 ) {
   private val lock = ReentrantLock(true)
 
@@ -90,6 +93,64 @@ class BackgroundExecutionCoordinator(
     )
   }
 
+  /** Forces a fresh disk load and validation of `installed_plan.v1.json` under the shared lock. */
+  fun loadInstalledPlan(): InstalledPlanStatus = withLock {
+    requirePlanStore().load()
+  }
+
+  /** Returns current installed-plan status under the shared lock. */
+  fun getInstalledPlanStatus(): InstalledPlanStatus = withLock {
+    requirePlanStore().getStatus()
+  }
+
+  /** Returns the validated [InstalledPlanSnapshot] under the shared lock. */
+  fun getInstalledPlanSnapshot(): InstalledPlanSnapshot = withLock {
+    requirePlanStore().getSnapshot()
+  }
+
+  /**
+   * Strictly validates and installs [planJson] under the shared fair lock and
+   * clear-journal barrier:
+   * 1. Proves the event journal is `HEALTHY` and empty.
+   * 2. Proves `installed_plan.v1.json` is healthy and writable.
+   * 3. Strictly decodes and validates [planJson].
+   * 4. Rejects stale/conflicting generations via [InstalledPlanStore.validateInstall].
+   * 5. Registers `(planId, planGeneration, lastSegmentIndex)` in the journal header.
+   * 6. Atomically writes `installed_plan.v1.json`.
+   *
+   * Note: if step 6 encounters an I/O error after step 5 commits journal bounds,
+   * `installed_plan.v1.json` remains untouched and callers must allocate a higher
+   * `planGeneration` on retry.
+   */
+  fun installPlan(planJson: String): InstallPlanResult = runWithClearJournalBarrier {
+    val activePlanStore = requirePlanStore()
+    activePlanStore.assertReady()
+    val plan = TransitionPlanJsonCodec.decodePlan(planJson)
+    activePlanStore.validateInstall(plan)
+    store.registerPlanBounds(
+      planId = plan.planId,
+      planGeneration = plan.planGeneration,
+      finalSegmentIndex = plan.segments.lastIndex,
+    )
+    activePlanStore.installValidatedPlan(plan)
+  }
+
+  /**
+   * Cancels the active plan (or advances the inactive cancellation tombstone)
+   * inside the shared fair lock and clear-journal barrier.
+   */
+  fun cancelPlan(planGeneration: Long, reason: String): CancelPlanResult = runWithClearJournalBarrier {
+    requirePlanStore().cancelPlan(planGeneration = planGeneration, reason = reason)
+  }
+
+  private fun requirePlanStore(): InstalledPlanStore {
+    return planStore ?: throw InstalledPlanException(
+      PlanErrorCode.PLAN_STORAGE_IO_ERROR,
+      "Installed plan store is not configured",
+      health = InstalledPlanHealth.IO_ERROR,
+    )
+  }
+
   private inline fun <T> withLock(block: () -> T): T {
     lock.lock()
     try {
@@ -107,7 +168,7 @@ class BackgroundExecutionCoordinator(
 
     /**
      * Returns the process-wide [BackgroundExecutionCoordinator] backed by
-     * `context.applicationContext.noBackupFilesDir/tawt_bg/event_journal.v1.json`.
+     * `context.applicationContext.noBackupFilesDir/tawt_bg/{event_journal.v1.json, installed_plan.v1.json}`.
      *
      * Always uses `applicationContext` so no `Activity` reference is retained.
      */
@@ -116,9 +177,16 @@ class BackgroundExecutionCoordinator(
       return synchronized(this) {
         sharedInstance ?: run {
           val appContext = context.applicationContext
-          val fileIO = AtomicJournalFileIO.forAndroid(appContext)
-          val store = NativeEventJournalStore(fileIO)
-          BackgroundExecutionCoordinator(store).also { sharedInstance = it }
+          val journalFileIO = AtomicJournalFileIO.forAndroid(appContext)
+          val store = NativeEventJournalStore(journalFileIO)
+          val bgDir = File(appContext.noBackupFilesDir, InstalledPlanConstants.STORAGE_DIR_NAME)
+          val planFileIO = AtomicJournalFileIO(
+            directory = bgDir,
+            fileName = InstalledPlanConstants.PLAN_FILE_NAME,
+            fileOps = AndroidAtomicFileOps(),
+          )
+          val planStore = InstalledPlanStore(planFileIO)
+          BackgroundExecutionCoordinator(store, planStore).also { sharedInstance = it }
         }
       }
     }

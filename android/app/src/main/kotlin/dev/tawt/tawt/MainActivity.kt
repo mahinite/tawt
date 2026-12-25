@@ -6,12 +6,13 @@ import android.os.Bundle
 import android.view.View
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import dev.tawt.tawt.background.AndroidBackgroundControlPlatformBridge
 import dev.tawt.tawt.background.AndroidLegacyNotificationCleanup
+import dev.tawt.tawt.background.BackgroundControlChannelHandler
 import dev.tawt.tawt.background.BackgroundControlConstants
 import dev.tawt.tawt.background.BackgroundEventsChannelHandler
 import dev.tawt.tawt.background.BackgroundExecutionCoordinator
 import dev.tawt.tawt.background.JournalConstants
-import dev.tawt.tawt.background.LegacyNotificationChannelHandler
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -20,7 +21,7 @@ class MainActivity : FlutterActivity() {
   private var backgroundEventsChannel: MethodChannel? = null
   private var backgroundEventsHandler: BackgroundEventsChannelHandler? = null
   private var backgroundControlChannel: MethodChannel? = null
-  private var backgroundControlHandler: LegacyNotificationChannelHandler? = null
+  private var backgroundControlHandler: BackgroundControlChannelHandler? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -42,8 +43,13 @@ class MainActivity : FlutterActivity() {
     backgroundEventsChannel = eventsChannel
     backgroundEventsHandler = eventsHandler
 
-    val controlHandler = LegacyNotificationChannelHandler(
-      AndroidLegacyNotificationCleanup(applicationContext),
+    val controlHandler = BackgroundControlChannelHandler(
+      coordinator = coordinator,
+      legacyCleaner = AndroidLegacyNotificationCleanup(applicationContext),
+      platformBridge = AndroidBackgroundControlPlatformBridge(
+        context = applicationContext,
+        activity = this,
+      ),
     )
     val controlChannel = MethodChannel(
       flutterEngine.dartExecutor.binaryMessenger,
